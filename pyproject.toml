@@ -19,7 +19,8 @@ test = ["pytest>=7,<9", "asyncua>=1.1"]
 lineagents = "lineagents.__main__:main"
 
 [tool.setuptools]
-packages = ["lineagents"]
+packages = ["aaspire_mas", "lineagents"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
