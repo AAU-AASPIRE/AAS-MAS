@@ -6,6 +6,12 @@ branch taken and why, the step chosen among the ready set, with the frontier and
 A product with only the Production Sequence 2.0 has its steps asked for in their order. A call (a
 part made on the line, a child unit) is not run yet: it ends the product.
 
+**Restarted** (by its supervisor, after a crash): it is the same unit, its progress taken from its
+previous incarnation (``previous``) or, its process gone, from the journal (``journal``: the unit's
+entries, ``restore``). Each step it accepts and each result is journaled (kind ``step``), so a step
+that was accepted and has no result is **in question**: the unit's state is unconfirmed (D17), and the
+agent sends the unit to quarantine instead of going on with a guess.
+
 For a step: a call for proposals with the step's required capability to every resource agent it
 knows; answers are taken until each has answered or the call's replyBy has passed; of the proposals
 it chooses the one whose skill is built (no reconfiguration first), else the first, and rejects the
@@ -78,7 +84,8 @@ class ProductAgent(Agent):
     def __init__(self, address: str, product: dict, resources: Callable[[], list[str]] | None = None,
                  answer_seconds: float = 3.0, step_seconds: float = 600.0, retries: int = 1,
                  again_seconds: float = 1.0, report_to: tuple[str, str] | None = None, count: int | None = None,
-                 horizon: int = 3, runtime=None):
+                 horizon: int = 3, previous: "ProductAgent | None" = None, journal: list[dict] | None = None,
+                 runtime=None):
         super().__init__(address, runtime)
         self.product, self.resources = product, resources
         self.answer_seconds, self.step_seconds, self.retries = answer_seconds, step_seconds, retries
@@ -93,6 +100,36 @@ class ProductAgent(Agent):
         self.walk = Walk(self.bop, count) if self.bop is not None else None
         self.horizon = horizon                                   # how far its look-ahead goes (steps)
         self.initiator = Initiator(self)
+        self.current: str | None = None                          # the step accepted, its result not in
+        self.in_question: str | None = None                      # restarted with a step in question
+        if previous is not None:
+            self.unit, self.history, self.state, self.at = previous.unit, previous.history, previous.state, previous.at
+            self.walk, self.in_question = previous.walk, previous.current
+            self.context.update(unit=self.unit)
+        elif journal:
+            self.restore(journal)
+
+    def restore(self, entries: list[dict]) -> None:
+        """Its unit and progress from the journal: the steps done with their outputs, the one in question."""
+        mine = [e for e in entries if e.get("kind") == "step" and e.get("agent") == self.address] or \
+               [e for e in entries if e.get("kind") == "step"]
+        if not mine:
+            return
+        self.unit = mine[0].get("unit") or self.unit
+        self.context.update(unit=self.unit)
+        accepted = None
+        for entry in mine:
+            if entry.get("event") == "accepted":
+                accepted = entry.get("node")
+            elif entry.get("node") == accepted:
+                accepted = None
+                if entry.get("event") == "done" and self.walk is not None:
+                    try:
+                        self.walk.complete(entry["node"], entry.get("outputs") or {})
+                    except (KeyError, ValueError):               # a handling step (Receiving, ...): not in the BoP
+                        pass
+                self.history.append(Done(entry["node"], entry.get("resource"), outcome=entry.get("event", "")))
+        self.in_question = accepted
 
     @property
     def name(self) -> str:
@@ -139,7 +176,12 @@ class Order(OneShot):
     async def run(self) -> None:
         agent: ProductAgent = self.agent
         try:
-            if agent.walk is not None:
+            if agent.in_question is not None:                # restarted in the middle of a step (D17)
+                agent.history.append(Done(agent.in_question, outcome="quarantine",
+                                          detail="in question after a restart: the unit's state is unconfirmed"))
+                agent.decide("quarantine", agent.in_question, alternatives=["go on", "quarantine"],
+                             criteria="a step accepted without a result: its state is unconfirmed (D17)")
+            elif agent.walk is not None:
                 await self.along(agent.walk)
             else:
                 for step in steps(agent.product):
@@ -200,22 +242,21 @@ class Order(OneShot):
             left_out.add(done.agent)
         return done
 
-    def keys(self, required: dict) -> list[str]:
+    def keys(self, required: dict, planning: bool = False) -> list[str]:
         """Where to call for a capability when the agent has no directory of resources: every resource
-        serving the capability's key (a narrower class's too), and every one that can plan a skill."""
+        serving the capability's key (a narrower class's too); with ``planning``, every one that can plan
+        a skill for it (asked only when nobody offers it, built or described)."""
         from .aas import at, meanings
         name = next(iter(meanings(at(required, "Capability"))), "").rsplit("/", 1)[-1]
-        keys = [f"cap/**/{name}/**"] if name else []
-        if name not in ("Receiving", "Releasing", "Transporting", "Buffering"):
-            keys.append("planning/*")
-        return keys
+        if planning:
+            return ["planning/*"] if name and name not in ("Receiving", "Releasing", "Transporting", "Buffering") else []
+        return [f"cap/**/{name}/**"] if name else []
 
-    async def call(self, required: dict, resources: list[str] | None) -> Round:
-        """One call for proposals: to the resources named, or (none named) by the capability's key."""
+    async def call(self, required: dict, resources: list[str] | None, keys: list[str] | None = None) -> Round:
+        """One call for proposals: to the resources named, or (none named) to those serving ``keys``."""
         agent: ProductAgent = self.agent
         return await agent.initiator.call([required, state_element(agent.state)], to=resources or [],
-                                          key=None if resources is not None else self.keys(required),
-                                          seconds=agent.answer_seconds)
+                                          key=keys if resources is None else None, seconds=agent.answer_seconds)
 
     async def proposals(self, name: str, required: dict, left_out: set[str] = frozenset()):
         """Calls for proposals until one comes, asking again while the only ones that could propose
@@ -224,13 +265,22 @@ class Order(OneShot):
         agent: ProductAgent = self.agent
         clock = agent.clock
         started = clock.monotonic()
+        planning = False
         while True:
             named = agent.resources() if agent.resources is not None else None
-            round_ = await self.call(required, [r for r in named if r not in left_out] if named is not None else None)
+            round_ = await self.call(required, [r for r in named if r not in left_out] if named is not None else None,
+                                     self.keys(required, planning))
             proposals = [(p, Offer.from_element(p.elements[0])) for p in round_.proposals if p.sender not in left_out]
-            if proposals or not round_.busy or clock.monotonic() - started > agent.step_seconds:
+            if proposals or clock.monotonic() - started > agent.step_seconds:
                 break
-            await clock.sleep(agent.again_seconds)               # a module that offers it is busy
+            if not round_.busy:
+                if named is None and not planning and self.keys(required, planning=True):
+                    planning = True                              # nobody offers it: ask those that can plan it
+                    agent.decide(f"ask for a skill planned for {name}", "planning/*", alternatives=["planning/*", "give up"],
+                                 criteria="nobody offers it, built or described")
+                    continue
+                break
+            await clock.sleep(agent.again_seconds)               # busy (a step, or planning): ask again
         refusals = len(round_.refusals) + len(round_.not_understood)
         done = Done(name, proposals=len(proposals), refusals=refusals)
         if not proposals:
@@ -302,6 +352,8 @@ class Order(OneShot):
         """Accept the chosen proposal and wait for its result."""
         agent: ProductAgent = self.agent
         answer, offer = chosen
+        agent.current = done.step
+        agent.trace("step", event="accepted", node=done.step, resource=offer.resource, skill=offer.skill)
         await round_.accept(answer, [offer.element()])
         done.resource, done.skill, done.agent = offer.resource, offer.skill, answer.sender
         result = await round_.result(agent.step_seconds)
@@ -318,4 +370,7 @@ class Order(OneShot):
             done.outcome = "failed"
             done.detail = "; ".join(t["text"] for e in result.elements for t in e.get("value", []) if isinstance(t, dict))
         done.seconds = agent.clock.monotonic() - started
+        agent.trace("step", event=done.outcome, node=done.step, resource=offer.resource, outputs=done.results,
+                    **({"detail": done.detail} if done.detail else {}))
+        agent.current = None
         return done

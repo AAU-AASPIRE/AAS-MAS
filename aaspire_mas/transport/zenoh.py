@@ -270,8 +270,13 @@ class ZenohTransport(Transport):
                 query.reply(self._key(f"{LATEST}/{key}"), payload, encoding=JSON)
 
     async def latest(self, keyexpr: str) -> list[Sample]:
-        found = await self.query(f"{LATEST}/{keyexpr}", None, 1.0)
-        return [Sample(s.key[len(LATEST) + 1:], s.payload, timestamp=s.timestamp) for s in found]
+        """The router's storages first (they keep what a process that died published), then what the
+        publishers that are there hold themselves."""
+        found = {s.key: s for s in await self.query(keyexpr, None, 1.0)}
+        for s in await self.query(f"{LATEST}/{keyexpr}", None, 1.0):
+            key = s.key[len(LATEST) + 1:]
+            found.setdefault(key, Sample(key, s.payload, timestamp=s.timestamp))
+        return list(found.values())
 
     # Liveliness ---------------------------------------------------------------------------------------
 

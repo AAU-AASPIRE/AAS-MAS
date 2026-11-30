@@ -1,5 +1,7 @@
 """The agent manager: a resource agent for every module the AAS server holds, the order agent, and a
-product agent for every product ordered.
+batch agent for every order (which admits a product agent per unit). Every agent it starts is a child of
+the process's supervisor: a resource agent is restarted while its module's AAS is there and ended when
+it is deleted; the order agent is restarted; a batch agent ends with its batch.
 
 The AAS server is where a module becomes known: the registration service publishes its AAS there
 when the module is registered (by hand, or found by discovery: ``modreg serve --discover``). The
@@ -11,15 +13,17 @@ created, changed or deleted, and every ``every`` seconds anyway. It also answers
 agents are, so a product agent knows whom to call.
 
 Orders come to the order agent (``orders``, aaspire_mas.line.orders) as messages, or over HTTP with
-``http`` (a port: ``POST /orders``, ``GET /orders``); the manager starts a product agent for each unit
-(``<product idShort>-<n>``, ``n`` counting up from 1 while the manager runs). The agents run in the
-runtime the manager is made in (its transport: in-process, or Zenoh to reach other processes).
+``http`` (a port: ``POST /orders``, ``GET /orders``); the manager starts a batch agent for each order,
+which admits its units (``<product idShort>-<n>``, ``n`` counting up from 1 while the manager runs) up
+to the line's shuttles (or all at once on a line without them). The agents run in the runtime the
+manager is made in (its transport: in-process, or Zenoh to reach other processes). With
+``reconfigure``, the resource agents plan a skill their module lacks (modplan) and create it online.
 
     async with Runtime(ZenohTransport(listen=["tcp/0.0.0.0:7447"])):
         manager = Manager("http://localhost:8081", executor="opcua")
         await manager.start()                    # watches until stopped
-    vials = await manager.place("Vial2mLAAS", 3)
-    await vials[0].finished.wait(); vials[0].history
+    names = await manager.place("Vial2mLAAS", 3)
+    await manager.batches[-1].done.wait(); manager.orders[0].history
 """
 from __future__ import annotations
 
@@ -29,12 +33,14 @@ import json
 import os
 
 from aaspire_mas.runtime import Runtime
+from aaspire_mas.supervisor import PERMANENT, TEMPORARY, Child, Supervisor
 
 from .aas import SYSTEM_TYPE, AasServer, is_module, station
+from .batch import BatchAgent
 from .execute import DmpExecutor, OpcUaExecutor, SimulatedExecutor, simulated_reconfigure
 from .orders import OrderAgent
 from .product import ProductAgent
-from .resource import ResourceAgent
+from .resource import ResourceAgent, plan_skill
 
 ORDERS = "orders"                     # the order agent's name
 
@@ -57,8 +63,9 @@ def digest(env: dict) -> str:
 
 class Manager:
     def __init__(self, server: str, executor: str = "opcua", every: float = 5.0, reconfigure: bool = True,
-                 mqtt: str | None = None, http: int | None = None, runtime: Runtime | None = None):
-        self.server, self.runtime = AasServer(server), runtime
+                 mqtt: str | None = None, http: int | None = None, runtime: Runtime | None = None,
+                 supervisor: Supervisor | None = None):
+        self.server, self.runtime, self.supervisor = AasServer(server), runtime, supervisor
         self.executor_for = executor_kind(executor, server)
         self.simulated = executor == "simulated"          # then a reconfiguration is simulated too
         self.every, self.reconfigure, self.mqtt, self.http = every, reconfigure, mqtt, http
@@ -67,7 +74,9 @@ class Manager:
         self._web = None
         self.agents: dict[str, ResourceAgent] = {}       # by the module's AAS id
         self.seen: dict[str, str] = {}                    # by AAS id: the digest of the AAS last read
-        self.orders: list[ProductAgent] = []              # every product agent, in the order started
+        self.orders: list[ProductAgent] = []              # every product agent, in the order admitted
+        self.batches: list[BatchAgent] = []
+        self._counted = 0                                 # units ordered while the manager runs
         self.taker: OrderAgent | None = None
         self._task: asyncio.Task | None = None
 
@@ -83,10 +92,14 @@ class Manager:
         if self.runtime is None:
             from aaspire_mas.runtime import current
             self.runtime = current()
+        if self.supervisor is None:
+            self.supervisor = Supervisor(runtime=self.runtime)
+        if not self.supervisor.running:
+            await self.supervisor.start()
         self._poke = asyncio.Event()
         await self.sync()
-        self.taker = OrderAgent(self.address(ORDERS), self.place, runtime=self.runtime)
-        await self.taker.start()
+        self.taker = await self.supervisor.supervise(Child(self.address(ORDERS), lambda previous: OrderAgent(
+            self.address(ORDERS), self.place, runtime=self.runtime)))
         if self.mqtt:
             self._events = self._listen(self.mqtt, asyncio.get_running_loop())
         if self.http:
@@ -106,7 +119,7 @@ class Manager:
                 return web.json_response({"error": str(e).strip("'\"")}, status=404 if "holds no" in str(e) else 400)
             except (ValueError, TypeError) as e:
                 return web.json_response({"error": str(e)}, status=400)
-            return web.json_response({"agents": [a.address for a in agents]}, status=201)
+            return web.json_response({"agents": agents}, status=201)
 
         async def get(request):
             return web.json_response([{"agent": a.address, "unit": a.unit, "product": a.name, "finished": a.finished.is_set(),
@@ -143,8 +156,8 @@ class Manager:
             self._events.disconnect()
         if self._web is not None:
             await self._web.cleanup()
-        for agent in [*self.orders, *self.agents.values(), *([self.taker] if self.taker else [])]:
-            await agent.stop()
+        for name in list(self.supervisor.children):
+            await self.supervisor.end(name, "the manager stopped")
         self.agents.clear()
 
     async def _watch(self) -> None:
@@ -185,11 +198,11 @@ class Manager:
             self.seen[shell["id"]] = found
             agent = self.agents.get(shell["id"])
             if agent is None:
-                agent = ResourceAgent(self.address(shell["idShort"]), env, self.executor_for,
-                                      server=self.server.url if self.reconfigure else None,
-                                      management_host=self._host(env), runtime=self.runtime,
-                                      reconfigurer=simulated_reconfigure if self.simulated else None)
-                await agent.start()
+                name = self.address(shell["idShort"])
+                agent = await self.supervisor.supervise(Child(name, self._resource(name, env), restart=PERMANENT))
+                if agent is None:
+                    changed.append(f"not ready yet: {name}")
+                    continue
                 self.agents[shell["id"]] = agent
                 changed.append(f"started {agent.address}")
             elif not agent.busy:
@@ -198,35 +211,63 @@ class Manager:
         for gone in set(self.agents) - present:
             agent = self.agents.pop(gone)
             self.seen.pop(gone, None)
-            await agent.stop()
+            await self.supervisor.end(agent.address, "its AAS was deleted")
             changed.append(f"stopped {agent.address}")
-        for agent in self.agents.values():                # where a shuttle hands each module the product
-            agent.station = station(placed, agent.name)
+        for shell_id, agent in list(self.agents.items()):  # a restarted agent replaces the one before
+            child = self.supervisor.children.get(agent.address)
+            if child is not None and child.agent is not None:
+                self.agents[shell_id] = agent = child.agent
+            agent.station = station(placed, agent.name)  # where a shuttle hands each module the product
         for line in changed:
             print(f"agent manager: {line}", flush=True)
         return changed
 
-    async def place(self, product: str, quantity: int = 1, report_to: tuple[str, str] | None = None) -> list[ProductAgent]:
-        """A product agent for each of ``quantity`` units of ``product`` (its AAS's idShort or id),
-        reporting to ``report_to`` (whoever ordered, the order's conversation)."""
+    def _resource(self, name: str, env: dict):
+        """How the supervisor makes (and remakes) the resource agent of a module."""
+        def make(previous):
+            agent = ResourceAgent(name, previous.module if previous is not None else env, self.executor_for,
+                                  server=self.server.url if self.reconfigure else None,
+                                  management_host=self._host(env), runtime=self.runtime,
+                                  reconfigurer=simulated_reconfigure if self.simulated else None,
+                                  planner=plan_skill if self.reconfigure else None)
+            if previous is not None:                      # what it held: custody and bookings go on
+                agent.custody, agent.bookings, agent.station = previous.custody, previous.bookings, previous.station
+            return agent
+        return make
+
+    def shuttles(self) -> int:
+        """The resource agents that carry units (they offer Transporting): the line's WIP limit."""
+        return sum(any("/Transporting/" in k for k in a.keys) for a in self.agents.values())
+
+    async def place(self, product: str, quantity: int = 1, report_to: tuple[str, str] | None = None) -> list[str]:
+        """A batch of ``quantity`` units of ``product`` (its AAS's idShort or id), reporting to
+        ``report_to`` (whoever ordered, the order's conversation): the names its product agents get."""
         if quantity < 1:
             raise ValueError("an order is of at least one product")
         shell = next((s for s in await asyncio.to_thread(self.server.shells) if product in (s["idShort"], s["id"])), None)
         if shell is None or is_module({"assetAdministrationShells": [shell]}):
             raise KeyError(f"the AAS server holds no product {product}")
         env = await asyncio.to_thread(self.server.environment, shell)
-        started = []
-        for _ in range(quantity):
-            agent = ProductAgent(self.address(f"{shell['idShort']}-{len(self.orders) + 1}"), env, self.resources,
-                                 report_to=report_to, runtime=self.runtime)
-            await agent.start()
-            self.orders.append(agent)
-            started.append(agent)
-        return started
+        first = self._counted + 1
+        self._counted += quantity
+        names = [self.address(f"{shell['idShort']}-{n}") for n in range(first, first + quantity)]
+        name = self.address(f"batch-{shell['idShort']}-{first}")
+        batch = await self.supervisor.supervise(Child(name, lambda previous: BatchAgent(
+            name, env, quantity, self.supervisor, names, wip=self.shuttles() or quantity, report_to=report_to,
+            runtime=self.runtime), restart=TEMPORARY))
+        self.batches.append(batch)
+        asyncio.get_running_loop().create_task(self._follow(batch))
+        return names
 
-    async def order(self, product: str) -> ProductAgent:
-        """A product agent for one unit of ``product``."""
-        return (await self.place(product))[0]
+    async def _follow(self, batch: BatchAgent) -> None:
+        """The batch's units into ``orders`` as they are admitted; the batch ended when it is done."""
+        seen = 0
+        while not batch.done.is_set():
+            await asyncio.sleep(0.05)
+            self.orders += batch.units[seen:]
+            seen = len(batch.units)
+        self.orders += batch.units[seen:]
+        await self.supervisor.end(batch.address, "its batch is done")
 
     @staticmethod
     def _host(env: dict) -> str | None:

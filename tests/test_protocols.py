@@ -252,7 +252,10 @@ def test_modplan_plans_the_missing_skill_or_says_why_not(line):
             await asker.start()
             found = {}
             for case, required in (("bounded", request("BottomUpFilling", SYRINGE)), ("bare", request("BottomUpFilling"))):
-                found[case] = quotes_of([a async for a in asker.ask("planning/*", quote_request(asker, required), 600)])
+                first = quotes_of([a async for a in asker.ask("planning/*", quote_request(asker, required), 5)])
+                assert first[0].kind == "Busy" and "planning a skill for it: ask again" in first[0].reasons
+                await filling.plans_made()                               # planned in the background
+                found[case] = quotes_of([a async for a in asker.ask("planning/*", quote_request(asker, required), 5)])
             return found, filling.module is module, filling.log
     found, unchanged, log = run(main(), SimClock())
     bounded, bare = found["bounded"][0], found["bare"][0]

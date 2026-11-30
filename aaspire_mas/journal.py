@@ -1,7 +1,8 @@
 """The journal (mas-framework.md, 7.3): every agent's trace, append-only and hash-chained, kept in
 MongoDB by the recorder (12.9, decided 30 Nov).
 
-- **The agents' side** (``JournalTracer``, the runtime's tracer): each entry is published on
+- **The agents' side** (``JournalTracer``, the runtime's tracer; its outbox bounded by ``limit``, the
+  oldest given up and counted when nobody records): each entry is published on
   ``trace/<agent>`` (priority TRACE, below every message) and kept in the process's **outbox** until the
   recorder acknowledges it on ``trace-ack/<agent>``; what is not acknowledged within ``resend`` seconds
   is published again (the recorder keeps each entry once), so nothing is lost while the recorder is
@@ -37,8 +38,9 @@ class JournalTracer(Tracer):
     """Publishes every entry and keeps it until the recorder has it (see the module's description).
     ``also``: another tracer every entry goes to as well (a MemoryTracer, a file)."""
 
-    def __init__(self, resend: float = 5.0, flush: float = 3.0, also: Tracer | None = None):
-        self.resend, self.flush, self.also = resend, flush, also
+    def __init__(self, resend: float = 5.0, flush: float = 3.0, also: Tracer | None = None, limit: int = 100_000):
+        self.resend, self.flush, self.also, self.limit = resend, flush, also, limit
+        self.dropped = 0                                     # entries given up: the outbox was full (no recorder)
         self.outbox: dict[tuple[str, str], OrderedDict[int, dict]] = {}     # by (agent, run): seq -> entry
         self.sent: dict[tuple[str, str, int], float] = {}                   # when each was published last
         self._queue: asyncio.Queue | None = None
@@ -53,6 +55,11 @@ class JournalTracer(Tracer):
         if self.also is not None:
             self.also.record(entry)
         self.outbox.setdefault((entry["agent"], entry["run"]), OrderedDict())[entry["seq"]] = entry
+        if self.pending > self.limit:                        # nobody records: the oldest go, counted
+            oldest = min(self.outbox, key=lambda run: next(iter(self.outbox[run]), float("inf")))
+            if self.outbox[oldest]:
+                self.outbox[oldest].popitem(last=False)
+                self.dropped += 1
         if self._queue is not None:
             self._queue.put_nowait(entry)
 
@@ -262,6 +269,7 @@ class Recorder(Agent):
     (``last``), so the other agents' last entries reach the journal first."""
 
     last = True
+    kind = "recorder"
 
     def __init__(self, store: JournalStore, address: str = "recorder", runtime=None):
         super().__init__(address, runtime)

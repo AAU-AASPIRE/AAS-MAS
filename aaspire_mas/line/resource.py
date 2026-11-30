@@ -13,8 +13,10 @@ takes calls, decisions and bookings in its inbox; it publishes its state.
 2. a described skill covers it (saved by the skill editor, not built): **AfterReconfiguration**, its
    setup first;
 3. no skill covers it but the requirement is a process capability and the agent has a planner: it
-   **plans** one (modplan, in a thread; kept per capability and values), and offers it
-   **AfterReconfiguration** with the planning and setup time; no plan: **CannotDo** with modplan's why;
+   **plans** one (modplan) **in the background**, one plan at a time, and meanwhile refuses as busy
+   ("planning a skill for it: ask again"; a quote says Busy), so planning is never on a call's
+   deadline; the plan is kept per requirement, and the next call gets **AfterReconfiguration** with
+   the setup time, or **CannotDo** with modplan's why;
 4. busy (a step running, a proposal waiting for its decision): **Busy**; the module unavailable:
    **Unavailable**; otherwise **CannotDo** with the reasons.
 
@@ -58,6 +60,7 @@ CUSTODY_SECONDS = 3600.0
 SETUP_SECONDS = 30.0              # a reconfiguration's time, until measured (D11)
 QUOTE_SECONDS = 60.0              # how long a quote is valid
 LAB = "https://smartproductionlab.aau.dk/semantics/"
+HANDLING = ("Receiving", "Releasing", "Transporting", "Buffering")     # carrying a unit, not a process
 
 # A planner: (module, components, required capability container) -> the module's AAS with the planned
 # skill described and its capabilities derived, and the skill's name. modplan's by default (``plan_skill``).
@@ -129,6 +132,8 @@ class ResourceAgent(Agent):
         self.proposed: dict[str, tuple[Offer, float]] = {}   # by conversation: proposed, not decided; until when
         self.planned: dict[str, dict] = {}                   # by conversation: the module with a planned skill
         self._plans: dict[str, tuple[dict, str] | str] = {}  # by requirement: a plan, or why there is none
+        self._planning: dict[str, asyncio.Task] = {}          # by requirement: being planned
+        self._planner_lock = asyncio.Lock()                   # one plan at a time
         self.busy = False
         self.available = True                                # the module can be used (else: Unavailable)
         self.station: tuple[float, float, float] | None = None   # where a shuttle hands it the product
@@ -172,7 +177,10 @@ class ResourceAgent(Agent):
 
     @property
     def can_plan(self) -> bool:
-        return self.planner is not None and (self.components is not None or self.server is not None)
+        """It has a planner, a way to its components, and a process capability of its own (a shuttle or
+        the table, which carry units, plan no process skill)."""
+        return (self.planner is not None and (self.components is not None or self.server is not None)
+                and any(not k.split("/")[1] in HANDLING for k in self.keys))
 
     def describe(self) -> dict:
         skills = submodel(self.module, "Skills")
@@ -234,7 +242,9 @@ class ResourceAgent(Agent):
             return Assessment(CANNOT_DO, reasons=list(found), busy=found.busy)
         if refused := self.permitted("reconfigure", resource=self.name, planned=True):
             return Assessment(CANNOT_DO, reasons=[*found, refused])
-        planned = await self._plan(required)
+        planned = self._plan(required)
+        if planned is None:
+            return Assessment(BUSY, reasons=[*found, "planning a skill for it: ask again"], busy=True)
         if isinstance(planned, str):
             return Assessment(CANNOT_DO, reasons=[*found, f"no skill planned: {planned}"])
         module, skill = planned
@@ -249,12 +259,20 @@ class ResourceAgent(Agent):
         """A process capability (one a product requires of a module), not custody or transport."""
         from aaspire_mas.line.aas import at
         meaning = next(iter(meanings(at(required, "Capability"))), "")
-        return meaning.rsplit("/", 1)[-1] not in ("Receiving", "Releasing", "Transporting", "Buffering")
+        return meaning.rsplit("/", 1)[-1] not in HANDLING
 
-    async def _plan(self, required: dict) -> tuple[dict, str] | str:
-        """A skill planned for ``required`` (kept per requirement), or why there is none."""
+    def _plan(self, required: dict) -> tuple[dict, str] | str | None:
+        """A skill planned for ``required`` (kept per requirement), or why there is none; None while it
+        is being planned (started in the background if it was not)."""
         key = json.dumps(required, sort_keys=True)
-        if key not in self._plans:
+        if key in self._plans:
+            return self._plans[key]
+        if key not in self._planning:
+            self._planning[key] = self.spawn(self._planned(key, required), "plan")
+        return None
+
+    async def _planned(self, key: str, required: dict) -> None:
+        async with self._planner_lock:
             try:
                 if self.components is None:
                     from modsync.sources import load
@@ -263,7 +281,13 @@ class ResourceAgent(Agent):
                 self.note(f"planned {self._plans[key][1]}")
             except Exception as e:                       # noqa: BLE001 (NoPlan and the planner's errors: why)
                 self._plans[key] = f"{type(e).__name__}: {e}"
-        return self._plans[key]
+            finally:
+                self._planning.pop(key, None)
+
+    async def plans_made(self, seconds: float = 600.0) -> None:
+        """Until the plans under way are made (for tests and a quiet shutdown)."""
+        if self._planning:
+            await asyncio.wait(list(self._planning.values()), timeout=seconds)
 
     # The contract net ---------------------------------------------------------------------------------
 
