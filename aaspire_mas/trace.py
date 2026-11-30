@@ -7,8 +7,9 @@ agent, the time on the agent's clock, its kind (``sent``, ``received``, ``decisi
 conversation and message, and its **causation**: the message or decision that led to it, so the reason
 for anything is a chain back to a decision and what it weighed. A message's entry holds the whole frame.
 
-Each agent's entries form a hash chain (7.3): an entry holds the hash of the one before (``prev``) and
-its own (``hash``), so an entry removed or changed shows (``verify``). The runtime hands every entry to
+Each run of an agent (from its start to its stop; ``run``, an id of its own) forms a hash chain (7.3):
+an entry holds the hash of the one before (``prev``) and its own (``hash``), so an entry removed or
+changed shows (``verify``). A restarted agent begins a new run; the supervisor's entry links the two. The runtime hands every entry to
 its ``Tracer``; the recorder agent that writes them to the journal comes later, the sinks here are
 for tests and files.
 """
@@ -32,29 +33,31 @@ def digest(entry: dict) -> str:
 
 
 class Chain:
-    """One agent's sequence and hash chain."""
+    """One run of an agent: its id, its sequence and hash chain."""
 
-    def __init__(self):
+    def __init__(self, run: str | None = None):
+        import uuid
+        self.run = run or str(uuid.uuid4())
         self.seq, self.last = 0, GENESIS
 
     def link(self, entry: dict) -> dict:
         self.seq += 1
-        entry = {**entry, "seq": self.seq, "prev": self.last}
+        entry = {**entry, "run": self.run, "seq": self.seq, "prev": self.last}
         entry["hash"] = self.last = digest(entry)
         return entry
 
 
 def verify(entries: Iterable[dict]) -> bool:
-    """Whether each agent's entries, in their order, form an unbroken chain from its first."""
-    last: dict[str, str] = {}
-    seq: dict[str, int] = {}
+    """Whether each run's entries, in their order, form an unbroken chain from its first."""
+    last: dict[tuple, str] = {}
+    seq: dict[tuple, int] = {}
     for entry in entries:
-        agent = entry["agent"]
-        if entry["prev"] != last.get(agent, GENESIS) or entry["seq"] != seq.get(agent, 0) + 1:
+        run = (entry["agent"], entry.get("run"))
+        if entry["prev"] != last.get(run, GENESIS) or entry["seq"] != seq.get(run, 0) + 1:
             return False
         if entry["hash"] != digest(entry):
             return False
-        last[agent], seq[agent] = entry["hash"], entry["seq"]
+        last[run], seq[run] = entry["hash"], entry["seq"]
     return True
 
 

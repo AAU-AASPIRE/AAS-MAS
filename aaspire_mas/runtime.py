@@ -48,10 +48,13 @@ class Runtime:
 
     async def __aexit__(self, *exc) -> None:
         try:
-            for agent in list(self.agents.values()):
+            # The recorder (``last``) stops after the others, once their last entries are in the journal.
+            for agent in [a for a in self.agents.values() if not getattr(a, "last", False)]:
                 await agent.stop()
             if hasattr(self.tracer, "detach"):
                 await self.tracer.detach()
+            for agent in list(self.agents.values()):
+                await agent.stop()
             await self.transport.close()
         finally:
             _current.reset(self._token)

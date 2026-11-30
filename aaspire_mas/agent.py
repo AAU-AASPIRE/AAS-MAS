@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+import contextvars
 from contextvars import ContextVar
 import logging
 from typing import Any, AsyncIterator, Callable, Iterable
@@ -45,6 +46,14 @@ log = logging.getLogger("aaspire_mas")
 _cause: ContextVar[str | None] = ContextVar("aaspire_mas_cause", default=None)
 _correlation: ContextVar[dict | None] = ContextVar("aaspire_mas_correlation", default=None)
 CARRIED = ("batch", "unit", "product", "step")          # what a message's context carries to its receiver
+
+
+def _fresh() -> contextvars.Context:
+    """The current context (its runtime) with nothing of its trace: no unit, no causation."""
+    context = contextvars.copy_context()
+    context.run(_cause.set, None)
+    context.run(_correlation.set, None)
+    return context
 
 
 def _carried(message: I40Message) -> dict:
@@ -153,7 +162,7 @@ class Behaviour:
         await asyncio.wait_for(asyncio.shield(self._task), timeout)
 
     def _start(self) -> None:
-        self._task = self.agent.spawn(self._life(), type(self).__name__)
+        self._task = self.agent.spawn(self._life(), type(self).__name__, fresh=True)
 
     async def _life(self) -> None:
         try:
@@ -327,16 +336,21 @@ class Agent:
         """Add the behaviours (``add_behaviour``)."""
 
     async def start(self) -> None:
+        # Started with nothing of the starter's trace: its unit and causation are not the new agent's.
+        await asyncio.get_running_loop().create_task(self._starting(), context=_fresh())
+
+    async def _starting(self) -> None:
         runtime = self.runtime
         if self.address in runtime.agents:
             raise ValueError(f"an agent {self.address} runs already")
         runtime.agents[self.address] = self
+        self._chain = Chain()                                # a new run: its own chain
         self._inbox = await runtime.transport.inbox(self.address)
         self._token = await runtime.transport.declare_alive(self.address)
         self.running = True
         self.trace("lifecycle", event="started")
         await self.setup()
-        self.spawn(self._read(), "inbox")
+        self.spawn(self._read(), "inbox", fresh=True)
         for behaviour in self.behaviours:
             if behaviour._task is None:
                 behaviour._start()
@@ -366,9 +380,12 @@ class Agent:
             behaviour._start()
         return behaviour
 
-    def spawn(self, coroutine, name: str | None = None) -> asyncio.Task:
-        """A task of this agent's, cancelled when it stops; its failure is traced."""
-        task = asyncio.get_running_loop().create_task(coroutine, name=f"{self.address}:{name or 'task'}")
+    def spawn(self, coroutine, name: str | None = None, fresh: bool = False) -> asyncio.Task:
+        """A task of this agent's, cancelled when it stops; its failure is traced. It inherits what the
+        spawning task's trace is about (its unit, its causation), unless ``fresh`` (the agent's own
+        behaviours and its inbox start with nothing of whoever started the agent)."""
+        task = asyncio.get_running_loop().create_task(coroutine, name=f"{self.address}:{name or 'task'}",
+                                                      context=_fresh() if fresh else None)
         self._tasks.add(task)
         task.add_done_callback(self._ended)
         return task
