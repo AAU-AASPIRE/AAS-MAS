@@ -276,9 +276,16 @@ class Recorder(Agent):
         self.store = store
         self.counts: dict[str, int] = {}
 
+    async def prepare(self) -> None:
+        """Its start-up procedure: the journal's store open (MongoDB reached, its indexes made)."""
+        from .agent import NotReady
+        try:
+            await self.store.open()
+        except Exception as e:                           # noqa: BLE001 (the store's own errors: not ready)
+            raise NotReady(f"the journal's store: {type(e).__name__}: {e}") from e
+
     async def setup(self) -> None:
-        await self.store.open()
-        self._entries = await self.runtime.transport.subscribe(f"{TRACE_KEY}/*")
+        self._entries = await self.subscribe(f"{TRACE_KEY}/*")
         self.spawn(self._record(), "record")
 
     async def _record(self) -> None:
@@ -297,7 +304,5 @@ class Recorder(Agent):
                 {"agent": entry["agent"], "run": entry["run"], "seq": stored.acked}).encode(), priority=TRACE)
 
     async def stop(self) -> None:
-        if self.running:
-            await self._entries.close()
-        await super().stop()
+        await super().stop()                             # its subscription closed with the agent
         await self.store.close()

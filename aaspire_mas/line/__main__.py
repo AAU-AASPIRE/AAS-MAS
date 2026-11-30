@@ -10,9 +10,11 @@ The start-up sequence of a process (docs: aaspire-internal docs/mas-startup.md):
    listens, ``--listen``, default ``tcp/0.0.0.0:7447``; or ``--transport inprocess``), the tracer (with
    ``--mongo`` or ``--journal``, the journal's: every entry published and kept until the recorder has it;
    ``--trace`` a file as well) and the line's policy (``--policy``: a JSON file; development by default).
-2. **The recorder** (with ``--mongo``): first, so the journal has every other agent's start.
-3. **The supervisor** of this process (``supervisor-<host>-<pid>``); it also watches the line's
+2. **The supervisor** of this process (``supervisor-<host>-<pid>``); it also watches the line's
    liveliness (``Down``/``Up``) unless ``--no-line-watch`` (one per line does).
+3. **The recorder** (with ``--mongo``), the supervisor's child: retried while MongoDB is not there,
+   restarted if it crashes. The outbox keeps every entry until it is recorded, so the journal still has
+   every agent's start, the supervisor's too.
 4. **The manager**: the AAS server read (``--aas``; again on its MQTT events with ``--mqtt``, and every
    ``--every`` seconds), a **resource agent** per module (each through its start-up procedure to ready:
    its AAS, its executor, its capability keys, then its servers), then the **order agent**.
@@ -34,7 +36,7 @@ import sys
 from aaspire_mas import Runtime, run
 from aaspire_mas.journal import JournalTracer, MongoJournal, Recorder
 from aaspire_mas.policy import Policy
-from aaspire_mas.supervisor import Supervisor
+from aaspire_mas.supervisor import Child, Supervisor
 from aaspire_mas.trace import JsonLinesTracer
 
 from .manager import Manager
@@ -65,11 +67,11 @@ async def main_async(args) -> int:
     file = JsonLinesTracer(args.trace) if args.trace else None
     tracer = JournalTracer(also=file) if (args.mongo or args.journal) else file
     async with Runtime(transport(args), tracer=tracer, policy=policy(args.policy)) as runtime:
-        if args.mongo:                                               # 2. the recorder, first
-            await Recorder(MongoJournal(args.mongo)).start()
         supervisor = Supervisor(f"supervisor-{socket.gethostname().lower().replace('.', '-')}-{os.getpid()}",
                                 watch_line=not args.no_line_watch)
-        await supervisor.start()                                      # 3. the supervisor
+        await supervisor.start()                                      # 2. the supervisor
+        if args.mongo:                                                # 3. the recorder, its child
+            await supervisor.supervise(Child("recorder", lambda previous: Recorder(MongoJournal(args.mongo))))
         manager = Manager(args.aas, args.executor, args.every, not args.no_reconfigure, args.mqtt, args.http,
                           supervisor=supervisor)
         await manager.start()                                         # 4. resource agents, the order agent
