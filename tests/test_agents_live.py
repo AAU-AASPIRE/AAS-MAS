@@ -16,7 +16,7 @@ import pytest
 pytest.importorskip("aas_model")
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "AAS-MAS"), str(ROOT / "aseptic-line" / "cell" / "examples"), str(ROOT / "aseptic-line" / "cell" / "eval"), str(ROOT / "aaspire-tools" / "tests")]
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(ROOT / "aseptic-line" / "cell" / "examples"), str(ROOT / "aseptic-line" / "cell" / "eval"), str(ROOT / "aaspire-tools" / "tests")]
 
 import example_line                                                         # noqa: E402
 from aaspire_mas import Runtime, run                                         # noqa: E402

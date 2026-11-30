@@ -1,6 +1,6 @@
 <img src=".github/icon.png" alt="" width="96" align="right">
 
-# AAS-MAS
+# aaspire-mas
 The multi-agent orchestrator of the line: product, order and resource agents that bid for process steps using the AASs' capabilities, on a small runtime of its own (`aaspire_mas`: agents, behaviours, conversations, a clock that can run simulated time, tracing; in-process or over Zenoh).
 
 | Agent | What it does |

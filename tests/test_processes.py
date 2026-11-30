@@ -43,7 +43,7 @@ def manager(tmp_path):
         process = subprocess.Popen([sys.executable, "-m", "aaspire_mas", "--aas", AAS, "--listen", endpoint,
                                     "--executor", "simulated", "--http", str(http), "--stay"], cwd=ROOT, stdout=out,
                                    stderr=subprocess.STDOUT,
-                                   env={**os.environ, "PYTHONPATH": str(ROOT / "AAS-MAS"), "PYTHONUTF8": "1"})
+                                   env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]), "PYTHONUTF8": "1"})
     started, line = time.monotonic(), ""
     while time.monotonic() - started < 60:      # the manager says which agents run once they do
         line = next((l for l in log.read_text(encoding="utf-8").splitlines() if l.startswith("agents:")), "")
@@ -107,7 +107,7 @@ def test_a_product_agent_in_another_process_orders_over_zenoh(manager, tmp_path)
     assert "fillingmoduleaas" in started, started
     script = tmp_path / "order.py"
     script.write_text(ORDER, encoding="utf-8")
-    done = subprocess.run([sys.executable, str(script), str(ROOT / "AAS-MAS"), AAS, endpoint], cwd=ROOT,
+    done = subprocess.run([sys.executable, str(script), str(Path(__file__).resolve().parents[1]), AAS, endpoint], cwd=ROOT,
                           capture_output=True, text=True, timeout=180, env={**os.environ, "PYTHONUTF8": "1"})
     found = next((l for l in done.stdout.splitlines() if l.startswith("HISTORY ")), None)
     assert found, done.stdout[-2000:] + done.stderr[-2000:]
@@ -157,7 +157,7 @@ def test_an_order_from_another_process_gets_a_product_agent_per_vial(manager, tm
     assert "orders to orders" in started, started
     script = tmp_path / "customer.py"
     script.write_text(CUSTOMER, encoding="utf-8")
-    done = subprocess.run([sys.executable, str(script), str(ROOT / "AAS-MAS"), endpoint], cwd=ROOT,
+    done = subprocess.run([sys.executable, str(script), str(Path(__file__).resolve().parents[1]), endpoint], cwd=ROOT,
                           capture_output=True, text=True, timeout=240, env={**os.environ, "PYTHONUTF8": "1"})
     found = next((l for l in done.stdout.splitlines() if l.startswith("RECEIVED ")), None)
     assert found, done.stdout[-2000:] + done.stderr[-2000:]

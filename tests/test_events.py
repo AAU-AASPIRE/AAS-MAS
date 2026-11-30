@@ -20,7 +20,7 @@ import pytest
 pytest.importorskip("paho.mqtt")
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "AAS-MAS"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from aaspire_mas.line.aas import AasServer                                         # noqa: E402
 
@@ -75,7 +75,7 @@ def test_an_agent_starts_when_its_modules_aas_is_published(tmp_path):
                                     "--every", "600", "--executor", "simulated", "--transport", "inprocess", "--stay"],
                                    cwd=ROOT, stdout=out,
                                    stderr=subprocess.STDOUT,
-                                   env={**os.environ, "PYTHONPATH": str(ROOT / "AAS-MAS"), "PYTHONUTF8": "1"})
+                                   env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]), "PYTHONUTF8": "1"})
 
     def seen(text: str, seconds: float) -> float | None:
         started = time.monotonic()

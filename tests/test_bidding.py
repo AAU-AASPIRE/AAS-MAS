@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("aas_model")
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "AAS-MAS"), str(ROOT / "aseptic-line" / "cell" / "examples")]
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(ROOT / "aseptic-line" / "cell" / "examples")]
 
 import example_line                                                         # noqa: E402
 from aaspire_mas import Runtime, SimClock, run                               # noqa: E402
