@@ -1,4 +1,5 @@
-"""The runtime agents run in: a transport, a clock and a tracer, shared by the agents of one process.
+"""The runtime agents run in: a transport, a clock, a tracer and the line's policy, shared by the agents
+of one process.
 
     async with Runtime(InProcessTransport(), tracer=MemoryTracer()) as runtime:
         agent = MyAgent("resource-1")          # finds the runtime it is made in
@@ -13,6 +14,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from . import clock as clocks
+from .policy import Policy
 from .trace import Tracer
 from .transport import Transport
 
@@ -24,11 +26,12 @@ _current: ContextVar["Runtime"] = ContextVar("aaspire_mas_runtime")
 
 class Runtime:
     def __init__(self, transport: Transport | None = None, clock: clocks.Clock | None = None,
-                 tracer: Tracer | None = None):
+                 tracer: Tracer | None = None, policy: Policy | None = None):
         if transport is None:
             from .transport.inprocess import InProcessTransport
             transport = InProcessTransport()
         self.transport, self._clock, self.tracer = transport, clock, tracer or Tracer()
+        self.policy = policy or Policy()
         self.agents: dict[str, "Agent"] = {}          # the running agents, by name
         self._token = None
 
@@ -39,12 +42,16 @@ class Runtime:
     async def __aenter__(self) -> "Runtime":
         await self.transport.open()
         self._token = _current.set(self)
+        if hasattr(self.tracer, "attach"):                  # a tracer that publishes (the journal's)
+            await self.tracer.attach(self)
         return self
 
     async def __aexit__(self, *exc) -> None:
         try:
             for agent in list(self.agents.values()):
                 await agent.stop()
+            if hasattr(self.tracer, "detach"):
+                await self.tracer.detach()
             await self.transport.close()
         finally:
             _current.reset(self._token)

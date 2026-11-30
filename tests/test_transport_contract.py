@@ -96,17 +96,18 @@ def test_a_message_reaches_the_agents_inbox_only(ends):
 def test_a_query_reaches_every_server_whose_key_meets_it_until_the_timeout(ends):
     async def body(a, b):
         def server(name, delay=0.0, silent=False):
-            async def handler(key, payload):
+            async def handler(request):
                 await asyncio.sleep(delay)
                 if not silent:
-                    return json.dumps({"from": name, "asked": (payload or b"").decode()}).encode()
+                    return json.dumps({"from": name, "asked": (request.payload or b"").decode(),
+                                       "by": (request.attachment or {}).get("by")}).encode()
             return handler
         handles = [await a.serve(f"cap/Joining/Filling/filling{i}", server(f"filling{i}")) for i in range(3)]
         handles.append(await a.serve("cap/Joining/Filling/BottomUpFilling/slow", server("slow", delay=2.0)))
         handles.append(await a.serve("cap/Joining/Filling/silent", server("silent", silent=True)))
         handles.append(await a.serve("cap/Joining/Stoppering/stopper", server("stopper")))
         await asyncio.sleep(SETTLE)
-        quick = await b.query("cap/**/Filling/**", b"2 mL", timeout=1.0)
+        quick = await b.query("cap/**/Filling/**", b"2 mL", timeout=1.0, attachment={"by": "product-1"})
         patient = await b.query("cap/**/Filling/**", None, timeout=4.0)
         nobody = await b.query("cap/**/Capping/**", None, timeout=1.0)
         for h in handles:
@@ -117,6 +118,7 @@ def test_a_query_reaches_every_server_whose_key_meets_it_until_the_timeout(ends)
     answered = sorted(json.loads(s.payload)["from"] for s in quick)
     assert answered == ["filling0", "filling1", "filling2"]                 # the slow one missed the timeout
     assert {json.loads(s.payload)["asked"] for s in quick} == {"2 mL"}
+    assert {json.loads(s.payload)["by"] for s in quick} == {"product-1"}           # the attachment reached them
     assert sorted(s.key for s in quick) == [f"cap/Joining/Filling/filling{i}" for i in range(3)]
     assert sorted(json.loads(s.payload)["from"] for s in patient) == ["filling0", "filling1", "filling2", "slow"]
     assert nobody == []
@@ -165,3 +167,77 @@ def test_a_subscription_with_wildcards(ends):
 
     first, second, none = scenario(ends, body)
     assert (first.key, second.key, none) == ("events/Down/filling", "events/Late/product-1", None)
+
+
+def test_send_says_whether_the_agent_is_there_and_carries_the_attachment(ends):
+    async def body(a, b):
+        inbox = await b.inbox("resource-1")
+        await asyncio.sleep(SETTLE)
+        there = await a.send("resource-1", b"call", attachment={"unit": "urn:uuid:1", "step": "Filling"})
+        gone = await a.send("nobody", b"call")
+        got = await inbox.get(5)
+        await inbox.close()
+        return there, gone, got
+
+    there, gone, got = scenario(ends, body)
+    assert (there, gone) == (True, False)
+    assert got.payload == b"call" and got.attachment == {"unit": "urn:uuid:1", "step": "Filling"}
+    assert got.timestamp                                                          # the publisher's clock
+
+
+def test_a_late_subscriber_gets_the_history_kept_for_it(ends):
+    async def body(a, b):
+        for i in range(5):
+            await a.publish("events/Down/filling", str(i).encode(), history=3)
+        await asyncio.sleep(SETTLE)
+        late = await b.subscribe("events/**", history=True)
+        early = [await late.get(5) for _ in range(3)]
+        await a.publish("events/Down/filling", b"5", history=3)
+        after = await late.get(5)
+        plain = await b.subscribe("events/**")
+        nothing = await plain.get(0.3)
+        await late.close(), await plain.close()
+        return early, after, nothing
+
+    early, after, nothing = scenario(ends, body)
+    assert [s and s.payload for s in early] == [b"2", b"3", b"4"], early
+    assert after is not None and after.payload == b"5" and nothing is None, (after, nothing)
+
+
+def test_a_query_stream_gives_each_answer_as_it_comes_and_can_stop_early(ends):
+    async def body(a, b):
+        def server(name, delay):
+            async def handler(request):
+                await asyncio.sleep(delay)
+                return name.encode()
+            return handler
+        handles = [await a.serve(f"cap/Filling/{name}", server(name, delay))
+                   for name, delay in (("slow", 2.0), ("quick", 0.1), ("middle", 0.5))]
+        await asyncio.sleep(SETTLE)
+        order = [s.payload async for s in b.query_stream("cap/Filling/*", timeout=4.0)]
+        first = None
+        async for s in b.query_stream("cap/Filling/*", timeout=4.0):
+            first = s.payload
+            break                                                                   # the rest given up
+        offered, nobody = await b.providers("cap/Filling/**"), await b.providers("cap/Capping/**")
+        for h in handles:
+            await h.close()
+        return order, first, offered, nobody
+
+    order, first, offered, nobody = scenario(ends, body)
+    assert order == [b"quick", b"middle", b"slow"] and first == b"quick"
+    assert (offered, nobody) == (True, False)
+
+
+def test_who_is_alive_and_timestamps_that_only_go_forward(ends):
+    async def body(a, b):
+        tokens = [await a.declare_alive(n) for n in ("product-1", "product-2", "resource-1")]
+        await asyncio.sleep(SETTLE)
+        names = await b.alive_names("product-$*")
+        stamps = [a.timestamp() for _ in range(3)]
+        for t in tokens:
+            await t.close()
+        return names, stamps
+
+    names, stamps = scenario(ends, body)
+    assert names == ["product-1", "product-2"] and len(set(stamps)) == 3 and stamps == sorted(stamps)

@@ -159,7 +159,12 @@ def test_every_message_and_decision_is_traced_with_its_causation_and_chained():
             await work.join()
             return runtime.tracer
     tracer = run(main(), SimClock())
-    mine = tracer.where(unit="urn:uuid:1234")                    # one unit's history: one query
+    history = tracer.where(unit="urn:uuid:1234")                 # one unit's history: one query
+    # The answerer's handling of the unit's messages is in it: the context travelled with them.
+    assert [(e["agent"], e["kind"], e.get("step")) for e in history if e["agent"] == "a"] == [
+        ("a", "received", "Filling"), ("a", "sent", "Filling"), ("a", "received", "Filling")]
+    mine = [e for e in history if e["agent"] == "unit-agent"]
+    assert all(e["hlc"] for e in history) and [e["hlc"] for e in mine] == sorted(e["hlc"] for e in mine)
     assert [e["kind"] for e in mine] == ["lifecycle", "sent", "received", "decision", "sent", "conversation", "lifecycle"]
     assert all(e["batch"] == "batch-1" for e in mine) and [e.get("step") for e in mine] == [None] + ["Filling"] * 5 + [None]
     assert (mine[5]["reason"], mine[5]["messages"], mine[-1]["event"]) == ("closed", 3, "stopped")
@@ -201,3 +206,38 @@ def test_a_failing_handler_is_traced_and_the_next_message_handled():
 def test_names_are_one_key_chunk():
     with pytest.raises(ValueError):
         Agent("filling@localhost")
+
+
+def test_a_message_to_an_agent_that_is_not_there_is_not_awaited():
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            await Answerer("a", 1.0).start()
+            agent = Agent("asker")
+            await agent.start()
+            with agent.conversation(deadline=agent.clock.deadline(60), expect=["a", "gone"]) as c:
+                for to in ("a", "gone"):
+                    await c.send(I40Message(ASK, "asker", to, c.id))
+                got = [m.sender async for m in c.answers()]
+            return got, c.undelivered, c.ended, agent.clock.monotonic(), runtime.tracer
+    got, undelivered, ended, took, tracer = run(main(), SimClock())
+    assert (got, undelivered, ended) == (["a"], {"gone"}, "completed") and took < 60   # not the deadline
+    assert tracer.where(agent="asker", kind="sent", delivered=False)[0]["message"]["frame"]["receiver"]["identification"]["id"] == "gone"
+
+
+def test_the_policy_refuses_and_says_by_which_rule():
+    from aaspire_mas.policy import GMP, Policy
+
+    async def main():
+        policy = Policy(mode=GMP, qualified={"FillingModuleAAS"}, validated={("FillingModuleAAS", "Dispensing")},
+                        ranges={("FillingModuleAAS", "Dispensing", "Volume"): (0.5, 3.0)})
+        async with Runtime(tracer=MemoryTracer(), policy=policy) as runtime:
+            agent = Agent("filling")
+            await agent.start()
+            return [agent.permitted("run", resource="FillingModuleAAS", skill="Dispensing", arguments={"Volume": 2.0}),
+                    agent.permitted("run", resource="FillingModuleAAS", skill="Dispensing", arguments={"Volume": 5.0}),
+                    agent.permitted("offer", resource="FillingModuleAAS", skill="BottomUpFilling", built=False),
+                    agent.permitted("offer", resource="StopperingModuleAAS", skill="Stoppering", built=True)], runtime.tracer
+    answers, tracer = run(main(), SimClock())
+    assert answers[0] is None and "outside its validated range" in answers[1]
+    assert "not approved" in answers[2] and "not a qualified resource" in answers[3]
+    assert len(tracer.where(kind="policy")) == 3

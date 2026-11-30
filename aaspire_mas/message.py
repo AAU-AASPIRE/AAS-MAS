@@ -38,6 +38,9 @@ class I40Message:
     reply_to: str | None = None                              # the message this one answers
     reply_by: int | None = None                              # ms since the epoch: answers after it are not taken
     protocol: str = ""
+    # Not part of the frame: what the sender's trace said the message was about (unit, batch, step,
+    # its causation), carried beside it (the transport's attachment) so the receiver's trace says it too.
+    context: dict = field(default_factory=dict, compare=False, repr=False)
 
     def frame(self) -> dict:
         found = {

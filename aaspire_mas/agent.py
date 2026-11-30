@@ -18,6 +18,13 @@ deadline has passed. ``with agent.conversation(deadline=...) as c:`` opens it an
 Everything an agent sends, receives and decides is traced (``aaspire_mas.trace``) with its correlation
 ids: ``agent.context`` (batch, unit) and ``with agent.correlated(step=...)`` say what it is about, a
 message received or a decision taken (``decide``) is the causation of what follows in the same task.
+A message carries what it is about (``CARRIED``: batch, unit, product, step) beside its frame, so the
+agent that handles it traces its work under the same unit: a resource agent's steps are in the unit's
+history. A message to an agent that is not there is traced as undelivered, and a conversation stops
+awaiting that agent's answer.
+
+What an agent may do is the line's policy's (``aaspire_mas.policy``): ``permitted`` asks it, and a
+refusal is traced with the rule that refused.
 """
 from __future__ import annotations
 
@@ -37,6 +44,20 @@ log = logging.getLogger("aaspire_mas")
 
 _cause: ContextVar[str | None] = ContextVar("aaspire_mas_cause", default=None)
 _correlation: ContextVar[dict | None] = ContextVar("aaspire_mas_correlation", default=None)
+CARRIED = ("batch", "unit", "product", "step")          # what a message's context carries to its receiver
+
+
+def _carried(message: I40Message) -> dict:
+    return {k: v for k, v in (message.context or {}).items() if k in CARRIED}
+
+
+def _taking(message: I40Message, own: bool = True) -> None:
+    """The task now handles ``message``: it is the causation of what follows, and what the message was
+    about is what the task's trace is about (``own``: under what the task says itself)."""
+    _cause.set(message.message_id)
+    carried = _carried(message)
+    if carried:
+        _correlation.set({**carried, **(_correlation.get() or {})} if own else carried)
 
 Filter = Callable[[I40Message], bool]
 
@@ -112,7 +133,7 @@ class Behaviour:
         """The next message in this behaviour's mailbox within ``timeout`` seconds, else None."""
         message = await _get(self.mailbox, timeout)
         if message is not None:
-            _cause.set(message.message_id)
+            _taking(message)
         return message
 
     def kill(self) -> None:
@@ -187,7 +208,8 @@ class OnMessage(Behaviour):
     async def _main(self) -> None:
         while not self._killed:
             message = await self.mailbox.get()
-            _cause.set(message.message_id)
+            _correlation.set(None)
+            _taking(message, own=False)
             try:
                 await self.handle(message)
             except Exception as e:                   # noqa: BLE001 (traced, the next message handled)
@@ -202,6 +224,7 @@ class Conversation:
         self.agent, self.id, self.deadline = agent, id or new_id(), deadline
         self.messages: list[I40Message] = []          # sent and received, in order
         self.awaiting: set[str] = set(expect)         # the agents whose answer is still awaited
+        self.undelivered: set[str] = set()            # the agents a message did not reach (not there)
         self.ended: str | None = None                 # completed, deadline, closed
         self.correlation = dict(_correlation.get() or {})   # what it is about (a step): its messages' trace too
         self._queue: asyncio.Queue[I40Message] = asyncio.Queue()
@@ -214,10 +237,16 @@ class Conversation:
     def expect(self, *agents: str) -> None:
         self.awaiting.update(agents)
 
-    async def send(self, message: I40Message) -> None:
+    async def send(self, message: I40Message) -> bool:
+        """Send ``message`` in this conversation; whether its receiver was there (if not, its answer
+        is no longer awaited)."""
         message.conversation = self.id
         self.messages.append(message)
-        await self.agent.send(message)
+        delivered = await self.agent.send(message)
+        if not delivered:
+            self.undelivered.add(message.receiver)
+            self.awaiting.discard(message.receiver)
+        return delivered
 
     def _deliver(self, message: I40Message) -> None:
         self.messages.append(message)
@@ -236,7 +265,7 @@ class Conversation:
             if message is None:
                 return None
             if wanted is None or message.type in wanted:
-                _cause.set(message.message_id)
+                _taking(message)
                 return message
 
     async def answers(self, types: Iterable[str] | None = None) -> AsyncIterator[I40Message]:
@@ -360,12 +389,16 @@ class Agent:
         self.conversations[found.id] = found
         return found
 
-    async def send(self, message: I40Message) -> None:
+    async def send(self, message: I40Message) -> bool:
+        """Send ``message`` to its receiver; whether the receiver was there to take it."""
         if not message.sender:
             message.sender = self.address
-        payload = message.to_bytes()
-        self.trace("sent", message)
-        await self.runtime.transport.send(message.receiver, payload)
+        about = {k: v for k, v in {**self.context, **(_correlation.get() or {})}.items() if k in CARRIED}
+        message.context = about
+        delivered = await self.runtime.transport.send(message.receiver, message.to_bytes(),
+                                                     attachment={"context": about, "causation": _cause.get()})
+        self.trace("sent", message, **({} if delivered else {"delivered": False}))
+        return delivered
 
     async def _read(self) -> None:
         async for sample in self._inbox:
@@ -374,15 +407,17 @@ class Agent:
             except (ValueError, KeyError, TypeError, IndexError) as e:
                 self.trace("error", where="inbox", error=f"not an I4.0 message: {e}")
                 continue
+            carried = (sample.attachment or {}).get("context")
+            message.context = dict(carried) if isinstance(carried, dict) else {}
             self._dispatch(message)
 
     def _dispatch(self, message: I40Message) -> None:
         conversation = self.conversations.get(message.conversation)
         if conversation is not None:
-            self.trace("received", message, **conversation.correlation)
+            self.trace("received", message, **{**_carried(message), **conversation.correlation})
             conversation._deliver(message)
             return
-        self.trace("received", message)
+        self.trace("received", message, **_carried(message))
         taken = False
         for behaviour in self.behaviours:
             if behaviour.filter is None or behaviour.filter(message):
@@ -394,6 +429,19 @@ class Agent:
     def unhandled(self, message: I40Message) -> None:
         """A message no conversation and no behaviour takes."""
         self.trace("lifecycle", message, event="unhandled")
+
+    def permitted(self, action: str, **facts) -> str | None:
+        """None if the line's policy lets this agent do ``action`` (with ``facts``), else the rule that
+        refuses it (traced)."""
+        try:
+            policy = self.runtime.policy
+        except LookupError:
+            return None
+        refused = policy.check(self, action, facts)
+        if refused:
+            self.trace("policy", action=action, refused=refused, mode=policy.mode,
+                       **{k: v for k, v in facts.items() if isinstance(v, (str, int, float, bool))})
+        return refused
 
     def decide(self, what: str, chosen: Any, alternatives: Iterable[Any] = (), criteria: str | None = None,
                inputs: Iterable[str] = (), **fields) -> str:
@@ -419,8 +467,8 @@ class Agent:
             runtime = self.runtime
         except LookupError:
             return
-        entry = {"time": self.clock.now(), "agent": self.address, "version": self.version, "kind": kind,
-                 **self.context, **(_correlation.get() or {})}
+        entry = {"time": self.clock.now(), "hlc": runtime.transport.timestamp(), "agent": self.address,
+                 "version": self.version, "kind": kind, **self.context, **(_correlation.get() or {})}
         if kind in ("sent", "decision", "error", "lifecycle", "conversation"):
             entry["causation"] = _cause.get()
         if message is not None:
