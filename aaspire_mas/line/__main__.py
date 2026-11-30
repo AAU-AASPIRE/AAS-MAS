@@ -63,7 +63,19 @@ def policy(path: str | None) -> Policy:
                   ranges={tuple(k.split("/")): tuple(v) for k, v in data.get("ranges", {}).items()})
 
 
+def stop_on_terminate() -> None:
+    """SIGTERM (``docker stop``) ends the process as Ctrl-C does: every agent stopped, its interface
+    saying so, the outbox flushed. (Not on Windows: there is no SIGTERM to handle.)"""
+    import signal
+    task = asyncio.current_task()
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    except (NotImplementedError, AttributeError, RuntimeError):
+        pass
+
+
 async def main_async(args) -> int:
+    stop_on_terminate()
     file = JsonLinesTracer(args.trace) if args.trace else None
     tracer = JournalTracer(also=file) if (args.mongo or args.journal) else file
     async with Runtime(transport(args), tracer=tracer, policy=policy(args.policy)) as runtime:
@@ -126,7 +138,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         return run(main_async(args))
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         return 0
 
 
