@@ -22,7 +22,37 @@ class InProcess:
         pass
 
 
+class Zenoh:
+    """Two sessions, peer to peer over loopback TCP: one listens, the other connects."""
+    clock = None
+
+    async def __aenter__(self):
+        from aaspire_mas.transport.zenoh import ZenohTransport
+        endpoint = f"tcp/127.0.0.1:{free_port()}"
+        self.ends = [ZenohTransport(line="test", listen=[endpoint]), ZenohTransport(line="test", connect=[endpoint])]
+        for end in self.ends:
+            await end.open()
+        await asyncio.sleep(0.5)                              # connected
+        return self.ends
+
+    async def __aexit__(self, *exc):
+        for end in self.ends:
+            await end.close()
+
+
+def free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 ENDS = {"inprocess": InProcess}
+try:
+    import zenoh                                                  # noqa: F401
+    ENDS["zenoh"] = Zenoh
+except ImportError:                                               # pragma: no cover
+    pass
 SETTLE = 0.3          # for a network's declarations to reach the other end; nothing in-process
 
 
