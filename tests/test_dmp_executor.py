@@ -19,7 +19,7 @@ sys.path[:0] = [str(ROOT / "AAS-MAS"), str(ROOT / "aseptic-line" / "cell" / "tes
 from test_dmp_live import REPOSITORY, UA_PORT, filling, installed, published, stack   # noqa: E402, F401 (fixture)
 from lineagents.aas import Offer                                                         # noqa: E402
 from lineagents.execute import DmpExecutor                                               # noqa: E402
-from lineagents.xmpp import run                                                          # noqa: E402
+from aaspire_mas import run                                                              # noqa: E402
 
 
 def test_a_skill_runs_through_the_aas_and_the_dmp(stack, request, tmp_path):      # noqa: F811

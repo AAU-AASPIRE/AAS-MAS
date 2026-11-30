@@ -13,21 +13,18 @@ import tempfile
 
 import pytest
 
-pytest.importorskip("spade")
 pytest.importorskip("aas_model")
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "AAS-MAS"), str(ROOT / "aseptic-line" / "cell" / "examples"), str(ROOT / "aseptic-line" / "cell" / "eval"), str(ROOT / "aaspire-tools" / "tests")]
 
 import example_line                                                         # noqa: E402
+from aaspire_mas import Runtime, run                                         # noqa: E402
 from lineagents.aas import is_module                                         # noqa: E402
 from lineagents.execute import OpcUaExecutor, SimulatedExecutor, rebuild     # noqa: E402
 from lineagents.product import ProductAgent                                  # noqa: E402
 from lineagents.resource import ResourceAgent                                # noqa: E402
-from lineagents.xmpp import embedded_server, run                             # noqa: E402
 from modreg.plancheck import at, children                                    # noqa: E402
-
-DOMAIN = "localhost"
 
 
 @pytest.fixture
@@ -56,15 +53,14 @@ async def order(module: dict, components: list[dict], product: dict, reconfigure
     """The product's steps: the filling module's agent on FORTE, the others simulated."""
     resources, _ = example_line.build()
     modules = {k: v for k, v in resources.items() if is_module(v) and k != "FillingModuleAAS"}
-    async with embedded_server(DOMAIN, port=0) as port:
-        agents = [ResourceAgent(f"fillingmoduleaas@{DOMAIN}", "secret", module,
-                                lambda env: OpcUaExecutor(env, components), reconfigurer=reconfigurer, port=port)]
-        agents += [ResourceAgent(f"{name.lower()}@{DOMAIN}", "secret", env, lambda env: SimulatedExecutor(0.05),
-                                 port=port) for name, env in modules.items()]
+    async with Runtime():                     # in this process, on the wall clock (FORTE runs in it)
+        agents = [ResourceAgent("fillingmoduleaas", module, lambda env: OpcUaExecutor(env, components),
+                                reconfigurer=reconfigurer)]
+        agents += [ResourceAgent(name.lower(), env, lambda env: SimulatedExecutor(0.05)) for name, env in modules.items()]
         for agent in agents:
-            await agent.start(auto_register=True)
-        ordered = ProductAgent(f"order1@{DOMAIN}", "secret", product, lambda: [str(a.jid) for a in agents], port=port)
-        await ordered.start(auto_register=True)
+            await agent.start()
+        ordered = ProductAgent("order1", product, lambda: [a.address for a in agents])
+        await ordered.start()
         await asyncio.wait_for(ordered.finished.wait(), 240)
         for agent in [ordered, *agents]:
             await agent.stop()

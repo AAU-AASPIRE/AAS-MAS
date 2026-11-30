@@ -12,7 +12,8 @@ run it.
   - ``DmpExecutor``: through the AAS server, the module's Operations invoked there and carried to its
     OPC UA methods by the DMP, the module's and the skill's state read from the time series the DMP
     writes (InfluxDB): one way in for every client, every call in the module's log, slower;
-  - ``SimulatedExecutor``: no module, the time a skill takes (tests, a demo without hardware).
+  - ``SimulatedExecutor``: no module, the time a skill takes on the clock (tests, a demo without
+    hardware, the simulation).
 
 ``simulated_reconfigure`` stands in for a reconfiguration with no module: the described skills are
 marked built in the agent's AAS.
@@ -31,6 +32,8 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+from aaspire_mas import clock
 
 from .aas import Offer
 
@@ -79,7 +82,7 @@ def reconfigure(server: str, module_id_short: str, host: str, port: int = MANAGE
 async def simulated_reconfigure(agent, seconds: float = 0.1) -> list[str]:
     """A reconfiguration with no module: every skill described in the agent's AAS becomes Built."""
     import copy
-    await asyncio.sleep(seconds)
+    await clock.current().sleep(seconds)
     agent.module = copy.deepcopy(agent.module)
     skills = next(s for s in agent.module["submodels"] if s.get("idShort") == "Skills")
     built = []
@@ -108,7 +111,7 @@ class SimulatedExecutor(Executor):
         self.seconds, self.fail, self.ran = seconds, fail, []
 
     async def run(self, offer: Offer, session: str) -> Result:
-        await asyncio.sleep(self.seconds)
+        await clock.current().sleep(self.seconds)
         self.ran.append((offer.skill, dict(offer.arguments)))
         if offer.skill in self.fail:
             raise Failed(f"{offer.skill} failed (simulated)")

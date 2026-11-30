@@ -1,8 +1,8 @@
 """An agent starts when its module's AAS is published, and stops when it is deleted: the manager
 listens to the AAS server's events (MQTT) and reads the server only then (its polling every ten
-minutes here). With the lab stack on this computer (deploy/aas.py up: the AAS server, Mosquitto, Prosody
-with the example line published); a copy of the filling module's AAS under ids of its own is published
-and deleted again.
+minutes here). With the lab stack on this computer (deploy/aas.py up: the AAS server and Mosquitto, with
+the example line published); a copy of the filling module's AAS under ids of its own is published and
+deleted again.
 """
 import base64
 import copy
@@ -17,7 +17,6 @@ import urllib.request
 
 import pytest
 
-pytest.importorskip("spade")
 pytest.importorskip("paho.mqtt")
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,14 +65,15 @@ def test_an_agent_starts_when_its_modules_aas_is_published(tmp_path):
         urllib.request.urlopen(f"{AAS}/shells?limit=1", timeout=3).close()
     except OSError:
         pytest.skip(f"no AAS server at {AAS}")
-    if not (reachable(1883) and reachable(5222)):
-        pytest.skip("the lab stack's Mosquitto (1883) and Prosody (5222) are needed")
+    if not reachable(1883):
+        pytest.skip("the lab stack's Mosquitto (1883) is needed")
     env = copy_of_filling()
     shell = env["assetAdministrationShells"][0]
     log = tmp_path / "manager.log"
     with open(log, "w", encoding="utf-8") as out:
         manager = subprocess.Popen([sys.executable, "-m", "lineagents", "--aas", AAS, "--mqtt", "localhost:1883",
-                                    "--every", "600", "--executor", "simulated", "--stay"], cwd=ROOT, stdout=out,
+                                    "--every", "600", "--executor", "simulated", "--transport", "inprocess", "--stay"],
+                                   cwd=ROOT, stdout=out,
                                    stderr=subprocess.STDOUT,
                                    env={**os.environ, "PYTHONPATH": str(ROOT / "AAS-MAS"), "PYTHONUTF8": "1"})
 
@@ -91,10 +91,10 @@ def test_an_agent_starts_when_its_modules_aas_is_published(tmp_path):
             assert call("POST", "submodels", submodel) in (200, 201)
         published = time.monotonic()
         assert call("POST", "shells", shell) in (200, 201)
-        assert seen(f"started {NAME.lower()}@localhost", 20) is not None, log.read_text(encoding="utf-8")
+        assert seen(f"started {NAME.lower()}", 20) is not None, log.read_text(encoding="utf-8")
         assert time.monotonic() - published < 20                       # not the ten minutes of polling
         call("DELETE", f"shells/{b64(shell['id'])}")
-        assert seen(f"stopped {NAME.lower()}@localhost", 20) is not None, log.read_text(encoding="utf-8")
+        assert seen(f"stopped {NAME.lower()}", 20) is not None, log.read_text(encoding="utf-8")
     finally:
         call("DELETE", f"shells/{b64(shell['id'])}")
         for submodel in env["submodels"]:

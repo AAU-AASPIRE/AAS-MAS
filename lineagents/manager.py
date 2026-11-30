@@ -4,18 +4,20 @@ product agent for every product ordered.
 The AAS server is where a module becomes known: the registration service publishes its AAS there
 when the module is registered (by hand, or found by discovery: ``modreg serve --discover``). The
 manager reads the server's shells every ``every`` seconds; for a module's AAS that is new it starts a
-resource agent (``<idShort in lower case>@<domain>``), for one that is gone it stops it, and for one
+resource agent (``<idShort in lower case>``), for one that is gone it stops it, and for one
 whose AAS changed (a skill built, a value changed) it gives the agent the new AAS. With ``mqtt`` (the
 broker the AAS server publishes its events to) it reads the server as soon as a shell or submodel is
 created, changed or deleted, and every ``every`` seconds anyway. It also answers who the resource
 agents are, so a product agent knows whom to call.
 
-Orders come to the order agent (``orders@<domain>``, lineagents.orders) over XMPP, or over HTTP with
+Orders come to the order agent (``orders``, lineagents.orders) as messages, or over HTTP with
 ``http`` (a port: ``POST /orders``, ``GET /orders``); the manager starts a product agent for each unit
-(``<product idShort>-<n>@<domain>``, ``n`` counting up from 1 while the manager runs).
+(``<product idShort>-<n>``, ``n`` counting up from 1 while the manager runs). The agents run in the
+runtime the manager is made in (its transport: in-process, or Zenoh to reach other processes).
 
-    manager = Manager("http://localhost:8081", domain="localhost", executor="opcua")
-    await manager.start()                    # watches until stopped
+    async with Runtime(ZenohTransport(listen=["tcp/0.0.0.0:7447"])):
+        manager = Manager("http://localhost:8081", executor="opcua")
+        await manager.start()                    # watches until stopped
     vials = await manager.place("Vial2mLAAS", 3)
     await vials[0].finished.wait(); vials[0].history
 """
@@ -23,11 +25,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import hmac
 import json
 import os
-from pathlib import Path
-import secrets
+
+from aaspire_mas.runtime import Runtime
 
 from .aas import SYSTEM_TYPE, AasServer, is_module, station
 from .execute import DmpExecutor, OpcUaExecutor, SimulatedExecutor, simulated_reconfigure
@@ -50,32 +51,14 @@ def executor_kind(kind: str, server: str | None = None):
     raise ValueError(f"no executor {kind!r}: opcua, dmp or simulated")
 
 
-def agents_secret() -> str:
-    """The secret the agents' passwords are made from: LINEAGENTS_SECRET, else one made at random on
-    first use and kept in ~/.lineagents-secret (outside the repository, which is public)."""
-    if os.environ.get("LINEAGENTS_SECRET"):
-        return os.environ["LINEAGENTS_SECRET"]
-    kept = Path.home() / ".lineagents-secret"
-    if not kept.exists():
-        kept.write_text(secrets.token_urlsafe(32), encoding="utf-8")
-    return kept.read_text(encoding="utf-8").strip()
-
-
-def password(jid: str, secret: str | None = None) -> str:
-    """An agent's XMPP password: the same for the same JID at every start (its account outlives the
-    agent on a server such as Prosody)."""
-    secret = secret if secret is not None else agents_secret()
-    return hmac.new(secret.encode(), jid.encode(), hashlib.sha256).hexdigest()[:24]
-
-
 def digest(env: dict) -> str:
     return hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest()
 
 
 class Manager:
-    def __init__(self, server: str, domain: str = "localhost", port: int = 5222, executor: str = "opcua",
-                 every: float = 5.0, reconfigure: bool = True, mqtt: str | None = None, http: int | None = None):
-        self.server, self.domain, self.port = AasServer(server), domain, port
+    def __init__(self, server: str, executor: str = "opcua", every: float = 5.0, reconfigure: bool = True,
+                 mqtt: str | None = None, http: int | None = None, runtime: Runtime | None = None):
+        self.server, self.runtime = AasServer(server), runtime
         self.executor_for = executor_kind(executor, server)
         self.simulated = executor == "simulated"          # then a reconfiguration is simulated too
         self.every, self.reconfigure, self.mqtt, self.http = every, reconfigure, mqtt, http
@@ -88,19 +71,22 @@ class Manager:
         self.taker: OrderAgent | None = None
         self._task: asyncio.Task | None = None
 
-    def jid(self, name: str) -> str:
-        return f"{name.lower()}@{self.domain}"
+    @staticmethod
+    def address(name: str) -> str:
+        return name.lower()
 
     def resources(self) -> list[str]:
-        """The resource agents' JIDs (a product agent's directory)."""
-        return [str(a.jid) for a in self.agents.values()]
+        """The resource agents' names (a product agent's directory)."""
+        return [a.address for a in self.agents.values()]
 
     async def start(self) -> None:
+        if self.runtime is None:
+            from aaspire_mas.runtime import current
+            self.runtime = current()
         self._poke = asyncio.Event()
         await self.sync()
-        jid = self.jid(ORDERS)
-        self.taker = OrderAgent(jid, password(jid), self.place, port=self.port)
-        await self.taker.start(auto_register=True)
+        self.taker = OrderAgent(self.address(ORDERS), self.place, runtime=self.runtime)
+        await self.taker.start()
         if self.mqtt:
             self._events = self._listen(self.mqtt, asyncio.get_running_loop())
         if self.http:
@@ -120,10 +106,10 @@ class Manager:
                 return web.json_response({"error": str(e).strip("'\"")}, status=404 if "holds no" in str(e) else 400)
             except (ValueError, TypeError) as e:
                 return web.json_response({"error": str(e)}, status=400)
-            return web.json_response({"agents": [str(a.jid) for a in agents]}, status=201)
+            return web.json_response({"agents": [a.address for a in agents]}, status=201)
 
         async def get(request):
-            return web.json_response([{"agent": str(a.jid), "product": a.name, "finished": a.finished.is_set(),
+            return web.json_response([{"agent": a.address, "unit": a.unit, "product": a.name, "finished": a.finished.is_set(),
                                        "done": a.done, "steps": [{"step": d.step, "outcome": d.outcome, "resource": d.resource,
                                                                   "skill": d.skill, "seconds": round(d.seconds, 2),
                                                                   "detail": d.detail, "results": d.results}
@@ -199,22 +185,21 @@ class Manager:
             self.seen[shell["id"]] = found
             agent = self.agents.get(shell["id"])
             if agent is None:
-                jid = self.jid(shell["idShort"])
-                agent = ResourceAgent(jid, password(jid), env, self.executor_for,
+                agent = ResourceAgent(self.address(shell["idShort"]), env, self.executor_for,
                                       server=self.server.url if self.reconfigure else None,
-                                      management_host=self._host(env), port=self.port,
+                                      management_host=self._host(env), runtime=self.runtime,
                                       reconfigurer=simulated_reconfigure if self.simulated else None)
-                await agent.start(auto_register=True)
+                await agent.start()
                 self.agents[shell["id"]] = agent
-                changed.append(f"started {agent.jid}")
+                changed.append(f"started {agent.address}")
             elif not agent.busy:
                 agent.module, agent.executor = env, self.executor_for(env)
-                changed.append(f"updated {agent.jid}")
+                changed.append(f"updated {agent.address}")
         for gone in set(self.agents) - present:
             agent = self.agents.pop(gone)
             self.seen.pop(gone, None)
             await agent.stop()
-            changed.append(f"stopped {agent.jid}")
+            changed.append(f"stopped {agent.address}")
         for agent in self.agents.values():                # where a shuttle hands each module the product
             agent.station = station(placed, agent.name)
         for line in changed:
@@ -232,9 +217,9 @@ class Manager:
         env = await asyncio.to_thread(self.server.environment, shell)
         started = []
         for _ in range(quantity):
-            jid = self.jid(f"{shell['idShort']}-{len(self.orders) + 1}")
-            agent = ProductAgent(jid, password(jid), env, self.resources, report_to=report_to, port=self.port)
-            await agent.start(auto_register=True)
+            agent = ProductAgent(self.address(f"{shell['idShort']}-{len(self.orders) + 1}"), env, self.resources,
+                                 report_to=report_to, runtime=self.runtime)
+            await agent.start()
             self.orders.append(agent)
             started.append(agent)
         return started

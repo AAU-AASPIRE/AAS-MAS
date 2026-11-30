@@ -26,12 +26,9 @@ Posts: the custody changes, and the result says who holds the product now (its H
 from __future__ import annotations
 
 import asyncio
-import time
 from typing import Awaitable, Callable
 
-from spade.agent import Agent
-from spade.behaviour import CyclicBehaviour
-from spade.template import Template
+from aaspire_mas import Agent, Match, OnMessage
 
 from . import i40
 from .aas import HELD_BY, HOLDING, OCCUPANCY, AasServer, Offer, offer, state_element, state_of
@@ -55,10 +52,10 @@ def refusal(reasons: list[str], busy: bool = False) -> list[dict]:
 
 
 class ResourceAgent(Agent):
-    def __init__(self, jid: str, password: str, module: dict, executor_for: Callable[[dict], Executor],
+    def __init__(self, address: str, module: dict, executor_for: Callable[[dict], Executor],
                  server: str | None = None, management_host: str | None = None,
-                 reconfigurer: Callable[["ResourceAgent"], Awaitable[list[str]]] | None = None, **options):
-        super().__init__(jid, password, **options)
+                 reconfigurer: Callable[["ResourceAgent"], Awaitable[list[str]]] | None = None, runtime=None):
+        super().__init__(address, runtime)
         self.module, self.executor_for = module, executor_for
         self.executor = executor_for(module)
         self.server, self.management_host, self.reconfigurer = server, management_host, reconfigurer
@@ -67,15 +64,15 @@ class ResourceAgent(Agent):
         self.station: tuple[float, float, float] | None = None   # where a shuttle hands it the product
         self.custody: dict[str, float] = {}    # the product agents whose products it has: until when
         self.log: list[str] = []
+        self.context.update(resource=self.name)
 
     @property
     def name(self) -> str:
         return self.module["assetAdministrationShells"][0]["idShort"]
 
     async def setup(self) -> None:
-        self.add_behaviour(Bidding(), Template(metadata={"type": i40.CALL}))
-        decided = Template(metadata={"type": i40.ACCEPT}) | Template(metadata={"type": i40.REJECT})
-        self.add_behaviour(Award(), decided)
+        self.add_behaviour(Bidding())
+        self.add_behaviour(Award())
 
     def note(self, line: str) -> None:
         self.log.append(line)
@@ -95,7 +92,7 @@ class ResourceAgent(Agent):
 
     def holds(self) -> set[str]:
         """The product agents whose products it has (a lapsed lease no longer counts)."""
-        now = time.time()
+        now = self.clock.now()
         for product in [p for p, until in self.custody.items() if until < now]:
             del self.custody[product]
             self.note(f"custody of {product} lapsed")
@@ -106,28 +103,26 @@ class ResourceAgent(Agent):
         the resource's custody (it has this product; how many it has)."""
         held = self.holds()
         if product in held:
-            self.custody[product] = time.time() + CUSTODY_SECONDS     # its agent is there: renewed
+            self.custody[product] = self.clock.now() + CUSTODY_SECONDS     # its agent is there: renewed
         return {**given, HOLDING: product in held, OCCUPANCY: float(len(held))}
 
     def reserved(self) -> bool:
         """A proposal waits for its decision (one whose decision is late no longer counts)."""
-        now = time.time()
+        now = self.clock.now()
         for conversation in [c for c, (_, until) in self.proposed.items() if until < now]:
             del self.proposed[conversation]
         return bool(self.proposed)
 
 
-class Bidding(CyclicBehaviour):
-    async def run(self) -> None:
-        message = await self.receive(timeout=1)
-        if message is None:
-            return
-        call = i40.I40Message.from_spade(message)
+class Bidding(OnMessage):
+    matches = Match(type=i40.CALL)
+
+    async def handle(self, call: i40.I40Message) -> None:
         agent: ResourceAgent = self.agent
-        if i40.expired(call):
+        if i40.expired(call, agent.clock.now()):
             return
         if not call.elements:
-            await self.send(call.answer(i40.NOT_UNDERSTOOD, [], ROLE).to_spade())
+            await self.send(call.answer(i40.NOT_UNDERSTOOD, [], ROLE))
             return
         found = offer(agent.module, call.elements[0], agent.state(call.sender, state_of(call.elements[1:])),
                       frozenset({OCCUPANCY}))
@@ -135,30 +130,28 @@ class Bidding(CyclicBehaviour):
             answer = call.answer(i40.REFUSE, refusal([f"{agent.name} is busy with another step"], busy=True), ROLE)
         elif isinstance(found, Offer):
             found.station = agent.station
-            until = (call.reply_by / 1000 if call.reply_by else time.time()) + DECISION_SECONDS
+            until = (call.reply_by / 1000 if call.reply_by else agent.clock.now()) + DECISION_SECONDS
             agent.proposed[call.conversation] = (found, until)
             answer = call.answer(i40.PROPOSAL, [found.element()], ROLE)
             agent.note(f"proposed {found.skill} for {call.conversation}")
         else:
             answer = call.answer(i40.REFUSE, refusal(found, found.busy), ROLE)
-        await self.send(answer.to_spade())
+        await self.send(answer)
 
 
-class Award(CyclicBehaviour):
-    async def run(self) -> None:
-        message = await self.receive(timeout=1)
-        if message is None:
-            return
-        decision = i40.I40Message.from_spade(message)
+class Award(OnMessage):
+    matches = Match(type=(i40.ACCEPT, i40.REJECT))
+
+    async def handle(self, decision: i40.I40Message) -> None:
         agent: ResourceAgent = self.agent
         proposed, _ = agent.proposed.pop(decision.conversation, (None, 0.0))
         if decision.type == i40.REJECT:
             return
         if proposed is None:                 # accepted after the proposal lapsed
-            await self.send(decision.answer(i40.FAILED, refusal([f"{agent.name}'s proposal had lapsed"]), ROLE).to_spade())
+            await self.send(decision.answer(i40.FAILED, refusal([f"{agent.name}'s proposal had lapsed"]), ROLE))
             return
         agent.busy = True
-        asyncio.get_running_loop().create_task(self.carry_out(decision, proposed))
+        agent.spawn(self.carry_out(decision, proposed), "carry out")
 
     async def carry_out(self, decision: i40.I40Message, proposed: Offer) -> None:
         agent: ResourceAgent = self.agent
@@ -179,7 +172,7 @@ class Award(CyclicBehaviour):
                 {"modelType": "SubmodelElementCollection", "idShort": "Results", "value": values}]}]
             if HOLDING in proposed.effects:               # the custody changes: who has the product now
                 if proposed.effects[HOLDING]:
-                    agent.custody[decision.sender] = time.time() + CUSTODY_SECONDS
+                    agent.custody[decision.sender] = agent.clock.now() + CUSTODY_SECONDS
                 else:
                     agent.custody.pop(decision.sender, None)
                 elements.append(state_element({HELD_BY: agent.name if proposed.effects[HOLDING] else ""}))
@@ -191,5 +184,5 @@ class Award(CyclicBehaviour):
             agent.note(f"failed {proposed.skill} for {decision.conversation}: {e}")
         finally:
             agent.busy = False
-        await self.send(answer.to_spade())
+        await self.send(answer)
 
