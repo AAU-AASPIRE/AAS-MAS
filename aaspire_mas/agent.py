@@ -25,6 +25,23 @@ awaiting that agent's answer.
 
 What an agent may do is the line's policy's (``aaspire_mas.policy``): ``permitted`` asks it, and a
 refusal is traced with the rule that refused.
+
+**Starting** (``start``), in this order: the agent is registered and subscribes its inbox (a message
+sent to it meanwhile waits there); it publishes its interface with the state ``starting``; its
+start-up procedure runs (``prepare``: what must hold before it can do its work, e.g. its AAS read and
+its module reached; ``NotReady`` says what does not, and the agent is not started); its behaviours and
+servers are declared (``setup``); then it is **ready**: its liveliness token is declared (others now
+see it), its interface is published with the state ``ready``, and its behaviours run. **Stopping**:
+its interface says ``stopped`` before its token goes, so whoever watches tells a stop from a death.
+
+**Its interface** (``interface()``, published at ``agent/<name>/interface``, kept for late readers):
+its kind and version, this run, the protocols it speaks and in which role, the keys it serves,
+subscribes to and publishes (``serve``, ``subscribe`` and ``publishes`` record them), its state, and
+what its kind adds (``describe``: a resource agent its capabilities).
+
+**A crash** is a one-shot, cyclic or periodic behaviour that ends with an error (a message whose
+handling fails is not: the next one is handled). The agent is then ``crashed``, and whoever watches it
+(``watchers``: its supervisor) is told.
 """
 from __future__ import annotations
 
@@ -109,11 +126,17 @@ class Match:
         return Match(lambda m: self(m) and other(m))
 
 
+class NotReady(Exception):
+    """An agent's start-up procedure found something that must hold first (its reason)."""
+
+
 class Behaviour:
     """What an agent does, as a task of its own. ``matches`` (on the class) or ``filter`` (given)
-    says which messages come to its mailbox; none: every message no conversation takes."""
+    says which messages come to its mailbox; none: every message no conversation takes. A behaviour
+    that is ``critical`` crashes its agent when it ends with an error."""
 
     matches: Filter | None = None
+    critical = True
 
     def __init__(self, filter: Filter | None = None):
         self.filter = filter if filter is not None else type(self).matches
@@ -170,9 +193,11 @@ class Behaviour:
             await self._main()
         except asyncio.CancelledError:
             raise
-        except Exception as e:                       # noqa: BLE001 (traced, the agent goes on)
+        except Exception as e:                       # noqa: BLE001 (traced; a critical one crashes the agent)
             self.error = e
             self.agent._failed(type(self).__name__, e)
+            if self.critical:
+                self.agent._crash(f"{type(self).__name__}: {type(e).__name__}: {e}")
         finally:
             try:
                 await self.on_end()
@@ -210,6 +235,8 @@ class Periodic(Behaviour):
 class OnMessage(Behaviour):
     """``handle`` each message that comes to it, one after the other. A message whose handling fails
     is traced, and the next one handled."""
+
+    critical = False
 
     async def handle(self, message: I40Message) -> None:     # pragma: no cover (an interface)
         raise NotImplementedError
@@ -300,10 +327,16 @@ class Conversation:
         self.close()
 
 
+STARTING, READY, STOPPED, CRASHED = "starting", "ready", "stopped", "crashed"
+
+
 class Agent:
-    """An agent (see the module's description). ``setup`` adds its behaviours."""
+    """An agent (see the module's description). ``prepare`` is its start-up procedure, ``setup`` adds
+    its behaviours and servers, ``describe`` adds to its interface."""
 
     version = "0.1"
+    kind = "agent"
+    protocols: tuple[tuple[str, str], ...] = ()        # (protocol id, role) it speaks
 
     def __init__(self, address: str, runtime: runtimes.Runtime | None = None):
         self.address = check_name(address)
@@ -315,6 +348,13 @@ class Agent:
         self._tasks: set[asyncio.Task] = set()
         self._inbox = self._token = None
         self._chain = Chain()
+        self.lifecycle = "created"
+        self.crashed: str | None = None                # why, if it crashed
+        self.watchers: list = []                       # called with (agent, why) when it crashes
+        self._serves: list[str] = []
+        self._subscribes: list[str] = []
+        self._publishes: list[str] = []
+        self._handles: list = []                       # servers and subscriptions, closed at stop
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.address}>"
@@ -332,8 +372,45 @@ class Agent:
         except LookupError:                           # made outside a runtime
             return clocks.current()
 
+    async def prepare(self) -> None:
+        """The start-up procedure: what must hold before the agent can work (NotReady if not)."""
+
     async def setup(self) -> None:
-        """Add the behaviours (``add_behaviour``)."""
+        """Add the behaviours (``add_behaviour``) and servers (``serve``)."""
+
+    def describe(self) -> dict:
+        """What this kind of agent adds to its interface."""
+        return {}
+
+    def interface(self) -> dict:
+        return {"name": self.address, "kind": self.kind, "version": self.version, "run": self._chain.run,
+                "state": self.lifecycle, "line": self.runtime.transport.line,
+                "protocols": [{"protocol": p, "role": r} for p, r in self.protocols],
+                "inbox": self.runtime.transport.inbox_key(self.address),
+                "serves": list(self._serves), "subscribes": list(self._subscribes), "publishes": list(self._publishes),
+                **self.describe()}
+
+    async def _announce(self, state: str) -> None:
+        import json
+        self.lifecycle = state
+        await self.runtime.transport.publish(f"agent/{self.address}/interface", json.dumps(self.interface()).encode(),
+                                             keep=True, history=1)
+
+    async def serve(self, key: str, handler) -> None:
+        """Serve queries under ``key`` (in the interface; closed when the agent stops)."""
+        self._handles.append(await self.runtime.transport.serve(key, handler))
+        self._serves.append(key)
+
+    async def subscribe(self, key: str, history: bool = False):
+        """A subscription (in the interface; closed when the agent stops)."""
+        found = await self.runtime.transport.subscribe(key, history)
+        self._handles.append(found)
+        self._subscribes.append(key)
+        return found
+
+    def publishes(self, *keys: str) -> None:
+        """Say in the interface which keys this agent publishes."""
+        self._publishes += [k for k in keys if k not in self._publishes]
 
     async def start(self) -> None:
         # Started with nothing of the starter's trace: its unit and causation are not the new agent's.
@@ -345,15 +422,43 @@ class Agent:
             raise ValueError(f"an agent {self.address} runs already")
         runtime.agents[self.address] = self
         self._chain = Chain()                                # a new run: its own chain
+        self.crashed = None
         self._inbox = await runtime.transport.inbox(self.address)
-        self._token = await runtime.transport.declare_alive(self.address)
+        self.publishes(f"agent/{self.address}/interface")
+        await self._announce(STARTING)
+        self.trace("lifecycle", event="starting")
+        try:
+            await self.prepare()
+        except Exception as e:
+            self.trace("lifecycle", event="not ready", why=f"{type(e).__name__}: {e}")
+            await self._closed()
+            await self._announce(STOPPED)
+            runtime.agents.pop(self.address, None)
+            raise
         self.running = True
-        self.trace("lifecycle", event="started")
         await self.setup()
+        self._token = await runtime.transport.declare_alive(self.address)
+        await self._announce(READY)
+        self.trace("lifecycle", event="started")
         self.spawn(self._read(), "inbox", fresh=True)
         for behaviour in self.behaviours:
             if behaviour._task is None:
                 behaviour._start()
+
+    async def _closed(self) -> None:
+        for handle in reversed(self._handles):
+            await handle.close()
+        self._handles.clear()
+        if self._inbox is not None:
+            await self._inbox.close()
+
+    def _crash(self, why: str) -> None:
+        if self.crashed is None and self.running:
+            self.crashed = why
+            self.lifecycle = CRASHED
+            self.trace("lifecycle", event="crashed", why=why)
+            for watcher in list(self.watchers):
+                watcher(self, why)
 
     async def stop(self) -> None:
         if not self.running:
@@ -366,9 +471,11 @@ class Agent:
         await asyncio.gather(*tasks, return_exceptions=True)
         for conversation in list(self.conversations.values()):
             conversation.close("stopped")
-        await self._inbox.close()
-        await self._token.close()
-        self.trace("lifecycle", event="stopped")
+        await self._closed()
+        await self._announce(CRASHED if self.crashed else STOPPED)
+        if self._token is not None:
+            await self._token.close()
+        self.trace("lifecycle", event="stopped", **({"crashed": self.crashed} if self.crashed else {}))
         self.runtime.agents.pop(self.address, None)
 
     def add_behaviour(self, behaviour: Behaviour, filter: Filter | None = None) -> Behaviour:
@@ -416,6 +523,53 @@ class Agent:
                                                      attachment={"context": about, "causation": _cause.get()})
         self.trace("sent", message, **({} if delivered else {"delivered": False}))
         return delivered
+
+    async def ask(self, key: str, message: I40Message, seconds: float):
+        """``message`` as a query to every agent serving a key that meets ``key`` (its receiver is the
+        key); each answer, as it comes, until all have answered or ``seconds`` have passed."""
+        message.sender = message.sender or self.address
+        about = {k: v for k, v in {**self.context, **(_correlation.get() or {})}.items() if k in CARRIED}
+        message.context = about
+        self.trace("sent", message, key=key)
+        async for sample in self.runtime.transport.query_stream(
+                key, message.to_bytes(), seconds, attachment={"context": about, "causation": _cause.get()}):
+            try:
+                answer = I40Message.from_json(sample.payload)
+            except (ValueError, KeyError, TypeError, IndexError) as e:
+                self.trace("error", where="ask", error=f"not an I4.0 message from {sample.key}: {e}")
+                continue
+            answer.context = dict(about)
+            self.trace("received", answer, **_carried(answer))
+            yield answer
+
+    async def answer_requests(self, key: str, answer) -> None:
+        """Serve ``key``: each request is an I4.0 message, handed to ``answer(message)``, whose message
+        (or None) is the reply; both traced under what the request was about."""
+        async def handler(request):
+            try:
+                message = I40Message.from_json(request.payload or b"")
+            except (ValueError, KeyError, TypeError, IndexError):
+                return None
+            carried = (request.attachment or {}).get("context")
+            message.context = dict(carried) if isinstance(carried, dict) else {}
+            message.receiver = self.address              # asked by key: received by this agent, answered from it
+            _correlation.set(None)
+            _taking(message, own=False)
+            self.trace("received", message, **_carried(message), key=key)
+            try:
+                reply = await answer(message)
+            except Exception as e:                       # noqa: BLE001 (traced, nothing answered)
+                self._failed(f"answering {key}", e, message)
+                return None
+            if reply is None:
+                return None
+            reply.context = message.context
+            self.trace("sent", reply, key=key)
+            return reply.to_bytes()
+
+        async def in_agent(request):                    # in a context of the agent's, not the transport's
+            return await asyncio.get_running_loop().create_task(handler(request), context=_fresh())
+        await self.serve(key, in_agent)
 
     async def _read(self) -> None:
         async for sample in self._inbox:

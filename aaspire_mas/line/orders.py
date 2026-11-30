@@ -55,6 +55,8 @@ Place = Callable[[str, int, tuple[str, str] | None], Awaitable[list[str]]]
 
 
 class OrderAgent(Agent):
+    kind = "orders"
+    protocols = ((ORDERING, TAKER),)
     def __init__(self, address: str, place: Place, runtime=None):
         super().__init__(address, runtime)
         self.place = place

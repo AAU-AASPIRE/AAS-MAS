@@ -42,12 +42,15 @@ from dataclasses import dataclass, field
 from typing import Callable
 import uuid
 
-from aaspire_mas import Agent, Conversation, Match, OnMessage, OneShot
+from aaspire_mas import Agent, OneShot
+from aaspire_mas.protocols.cnp import Initiator, LateProposals, Round
 
 from ..protocols import bidding as i40
 from .aas import HELD_BY, Offer, request, state_element, state_of, steps, transport_request
 from .bop import CALL, DECISION, Node, Walk, read as read_bop
 from .orders import ORDERING
+from aaspire_mas.protocols.bookings import BOOKING
+from aaspire_mas.protocols.quotes import QUOTING
 
 ROLE = i40.REQUESTER
 TRANSPORT, RECEIVE, RELEASE = "Transporting", "Receiving", "Releasing"     # their names in the history
@@ -70,7 +73,9 @@ class Done:
 
 
 class ProductAgent(Agent):
-    def __init__(self, address: str, product: dict, resources: Callable[[], list[str]],
+    kind = "product"
+    protocols = ((i40.BIDDING, i40.REQUESTER), (QUOTING, i40.REQUESTER), (BOOKING, i40.REQUESTER), (ORDERING, "productAgent"))
+    def __init__(self, address: str, product: dict, resources: Callable[[], list[str]] | None = None,
                  answer_seconds: float = 3.0, step_seconds: float = 600.0, retries: int = 1,
                  again_seconds: float = 1.0, report_to: tuple[str, str] | None = None, count: int | None = None,
                  horizon: int = 3, runtime=None):
@@ -87,6 +92,7 @@ class ProductAgent(Agent):
         self.bop = read_bop(product)                             # its bill of processes, if it has one
         self.walk = Walk(self.bop, count) if self.bop is not None else None
         self.horizon = horizon                                   # how far its look-ahead goes (steps)
+        self.initiator = Initiator(self)
 
     @property
     def name(self) -> str:
@@ -126,15 +132,7 @@ class ProductAgent(Agent):
 
     async def setup(self) -> None:
         self.add_behaviour(Order())
-        self.add_behaviour(LateProposals())
-
-
-class LateProposals(OnMessage):
-    """A proposal whose call is over: rejected, so that it does not hold its module."""
-    matches = Match(type=i40.PROPOSAL)
-
-    async def handle(self, message: i40.I40Message) -> None:
-        await self.send(message.answer(i40.REJECT, [], ROLE))
+        self.add_behaviour(LateProposals())          # a proposal after its round: rejected
 
 
 class Order(OneShot):
@@ -202,60 +200,68 @@ class Order(OneShot):
             left_out.add(done.agent)
         return done
 
-    async def call(self, required: dict, resources: list[str]) -> tuple[str, list, int, int]:
-        """One call for proposals: its conversation, the proposals, the refusals, and how many of
-        those only because the module was busy."""
-        agent: ProductAgent = self.agent
-        proposals: list[tuple[i40.I40Message, Offer]] = []
-        refusals = busy = 0
-        with agent.conversation(deadline=agent.clock.deadline(agent.answer_seconds), expect=resources) as call:
-            for resource in resources:
-                await call.send(i40.I40Message(i40.CALL, agent.address, resource, call.id,
-                                               [required, state_element(agent.state)], ROLE, i40.PROVIDER,
-                                               reply_by=call.reply_by, protocol=i40.BIDDING))
-            async for answer in call.answers():
-                if answer.type == i40.PROPOSAL and answer.elements:
-                    proposals.append((answer, Offer.from_element(answer.elements[0])))
-                elif answer.type in (i40.REFUSE, i40.NOT_UNDERSTOOD):
-                    refusals += 1
-                    busy += any(e.get("idShort") == "Busy" and e.get("value") == "true" for e in answer.elements)
-        return call.id, proposals, refusals, busy
+    def keys(self, required: dict) -> list[str]:
+        """Where to call for a capability when the agent has no directory of resources: every resource
+        serving the capability's key (a narrower class's too), and every one that can plan a skill."""
+        from .aas import at, meanings
+        name = next(iter(meanings(at(required, "Capability"))), "").rsplit("/", 1)[-1]
+        keys = [f"cap/**/{name}/**"] if name else []
+        if name not in ("Receiving", "Releasing", "Transporting", "Buffering"):
+            keys.append("planning/*")
+        return keys
 
-    async def proposals(self, name: str, required: dict, resources: list[str]):
+    async def call(self, required: dict, resources: list[str] | None) -> Round:
+        """One call for proposals: to the resources named, or (none named) by the capability's key."""
+        agent: ProductAgent = self.agent
+        return await agent.initiator.call([required, state_element(agent.state)], to=resources or [],
+                                          key=None if resources is not None else self.keys(required),
+                                          seconds=agent.answer_seconds)
+
+    async def proposals(self, name: str, required: dict, left_out: set[str] = frozenset()):
         """Calls for proposals until one comes, asking again while the only ones that could propose
-        are busy: the step's record so far, the proposals, the conversation, when it started."""
+        are busy: the step's record so far, the proposals ranked (with their offers), the round, when it
+        started."""
         agent: ProductAgent = self.agent
         clock = agent.clock
         started = clock.monotonic()
         while True:
-            conversation, proposals, refusals, busy = await self.call(required, resources)
-            if proposals or not busy or clock.monotonic() - started > agent.step_seconds:
+            named = agent.resources() if agent.resources is not None else None
+            round_ = await self.call(required, [r for r in named if r not in left_out] if named is not None else None)
+            proposals = [(p, Offer.from_element(p.elements[0])) for p in round_.proposals if p.sender not in left_out]
+            if proposals or not round_.busy or clock.monotonic() - started > agent.step_seconds:
                 break
             await clock.sleep(agent.again_seconds)               # a module that offers it is busy
+        refusals = len(round_.refusals) + len(round_.not_understood)
         done = Done(name, proposals=len(proposals), refusals=refusals)
         if not proposals:
+            await round_.reject()
             done.outcome = "nobody"
-            done.detail = (f"{busy} resource agents that offer it stayed busy" if busy else
-                           f"no proposal from {len(resources)} resource agents")
+            done.detail = (f"{round_.busy} resource agents that offer it stayed busy" if round_.busy else
+                           f"no proposal from {refusals} resource agents" + (f", {len(round_.unreached)} not reached"
+                                                                            if round_.unreached else ""))
             done.seconds = clock.monotonic() - started
-            return done, [], conversation, started
+            return done, [], round_, started
         # A built skill before one a reconfiguration creates; then whoever answered first.
         ranked = sorted(proposals, key=lambda p: not p[1].built)
-        agent.decide(f"resource for {name}", ranked[0][1].resource,
+        allowed = [p for p in ranked if not agent.permitted("accept", resource=p[1].resource, skill=p[1].skill, built=p[1].built)]
+        if not allowed:
+            await round_.reject()
+            done.outcome, done.detail = "nobody", "the line's policy allows none of the proposals"
+            return done, [], round_, started
+        agent.decide(f"resource for {name}", allowed[0][1].resource,
                      alternatives=[{"resource": o.resource, "skill": o.skill, "built": o.built} for _, o in ranked],
-                     criteria="a built skill before a reconfiguration, then the first to answer",
+                     criteria="allowed by the policy; a built skill before a reconfiguration, then the first to answer",
                      inputs=[a.message_id for a, _ in ranked])
-        return done, ranked, conversation, started
+        return done, allowed, round_, started
 
     async def ask(self, name: str, required: dict, left_out: set[str] = frozenset()) -> Done:
         """A step: the module chosen, the product carried there, the step carried out."""
         agent: ProductAgent = self.agent
-        done, proposals, conversation, started = await self.proposals(
-            name, required, [r for r in agent.resources() if r not in left_out])
+        done, proposals, round_, started = await self.proposals(name, required, left_out)
         if not proposals:
             return done
-        chosen, others = proposals[0], proposals[1:]
-        await self.reject(others)
+        chosen = proposals[0]
+        await round_.reject(but=chosen[0])
         station = chosen[1].station
         if station is not None and station != agent.at:
             moved = await self.custody(RECEIVE) if not agent.held_by else None    # Transporting needs a holder
@@ -265,12 +271,12 @@ class Order(OneShot):
                 moved = await self.transport(station)
                 agent.history.append(moved)
             if moved.outcome != "done":
-                await self.reject([chosen])
+                await round_.reject(only=[chosen[0]])
                 done.resource, done.outcome = chosen[1].resource, "failed"
                 done.detail = f"not carried to {chosen[1].resource}: {moved.detail or moved.outcome}"
                 done.seconds = agent.clock.monotonic() - started
                 return done
-        return await self.carry_out(done, chosen, conversation, started)
+        return await self.carry_out(done, chosen, round_, started)
 
     async def transport(self, station: tuple[float, float, float]) -> Done:
         """The product carried to ``station`` (by the resource that holds it: the others refuse)."""
@@ -285,26 +291,20 @@ class Order(OneShot):
         return await self.handling(name, request(name))
 
     async def handling(self, name: str, required: dict) -> Done:
-        """A call to every resource agent for something done to carry the product, not a step of it."""
-        agent: ProductAgent = self.agent
-        done, proposals, conversation, started = await self.proposals(name, required, agent.resources())
+        """A call for something done to carry the product, not a step of it."""
+        done, proposals, round_, started = await self.proposals(name, required)
         if not proposals:
             return done
-        await self.reject(proposals[1:])
-        return await self.carry_out(done, proposals[0], conversation, started)
+        await round_.reject(but=proposals[0][0])
+        return await self.carry_out(done, proposals[0], round_, started)
 
-    async def reject(self, proposals: list) -> None:
-        for answer, _ in proposals:
-            await self.send(answer.answer(i40.REJECT, [], ROLE))
-
-    async def carry_out(self, done: Done, chosen: tuple, conversation: str, started: float) -> Done:
+    async def carry_out(self, done: Done, chosen: tuple, round_: Round, started: float) -> Done:
         """Accept the chosen proposal and wait for its result."""
         agent: ProductAgent = self.agent
         answer, offer = chosen
-        with agent.conversation(conversation) as step:
-            await step.send(answer.answer(i40.ACCEPT, [offer.element()], ROLE))
-            done.resource, done.skill, done.agent = offer.resource, offer.skill, answer.sender
-            result = await self.result(step, agent.step_seconds)
+        await round_.accept(answer, [offer.element()])
+        done.resource, done.skill, done.agent = offer.resource, offer.skill, answer.sender
+        result = await round_.result(agent.step_seconds)
         if result is None:
             done.outcome, done.detail = "failed", "no result in time"
         elif result.type == i40.DONE:
@@ -319,15 +319,3 @@ class Order(OneShot):
             done.detail = "; ".join(t["text"] for e in result.elements for t in e.get("value", []) if isinstance(t, dict))
         done.seconds = agent.clock.monotonic() - started
         return done
-
-    async def result(self, step: Conversation, seconds: float) -> i40.I40Message | None:
-        """The step's result (``informConfirm`` or ``failure``) within ``seconds``. A proposal in its
-        conversation that came too late is rejected, so that it does not hold its module."""
-        clock = self.agent.clock
-        end = clock.monotonic() + max(0.0, seconds)
-        while (message := await step.receive(timeout=end - clock.monotonic())) is not None:
-            if message.type in (i40.DONE, i40.FAILED):
-                return message
-            if message.type == i40.PROPOSAL:
-                await self.send(message.answer(i40.REJECT, [], ROLE))
-        return None

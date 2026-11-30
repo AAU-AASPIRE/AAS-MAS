@@ -165,15 +165,15 @@ def test_every_message_and_decision_is_traced_with_its_causation_and_chained():
         ("a", "received", "Filling"), ("a", "sent", "Filling"), ("a", "received", "Filling")]
     mine = [e for e in history if e["agent"] == "unit-agent"]
     assert all(e["hlc"] for e in history) and [e["hlc"] for e in mine] == sorted(e["hlc"] for e in mine)
-    assert [e["kind"] for e in mine] == ["lifecycle", "sent", "received", "decision", "sent", "conversation", "lifecycle"]
-    assert all(e["batch"] == "batch-1" for e in mine) and [e.get("step") for e in mine] == [None] + ["Filling"] * 5 + [None]
-    assert (mine[5]["reason"], mine[5]["messages"], mine[-1]["event"]) == ("closed", 3, "stopped")
-    last = mine[4]
+    assert [e["kind"] for e in mine] == ["lifecycle", "lifecycle", "sent", "received", "decision", "sent", "conversation", "lifecycle"]
+    assert all(e["batch"] == "batch-1" for e in mine) and [e.get("step") for e in mine] == [None, None] + ["Filling"] * 5 + [None]
+    assert (mine[6]["reason"], mine[6]["messages"], mine[-1]["event"]) == ("closed", 3, "stopped")
+    last = mine[5]
     assert [e["kind"] for e in tracer.causes(last)] == ["sent", "decision", "received"]   # why it was sent
     assert tracer.causes(last)[-1]["message"]["frame"]["sender"]["identification"]["id"] == "a"
     # The answerer's answer was caused by the ask it received.
     answered = tracer.where(agent="a", kind="sent")[0]
-    assert answered["causation"] == mine[1]["message_id"]
+    assert answered["causation"] == mine[2]["message_id"]
     assert verify(tracer.entries)
     tampered = [dict(e) for e in tracer.entries]
     tampered[3]["chosen"] = "someone else"
@@ -241,3 +241,69 @@ def test_the_policy_refuses_and_says_by_which_rule():
     assert answers[0] is None and "outside its validated range" in answers[1]
     assert "not approved" in answers[2] and "not a qualified resource" in answers[3]
     assert len(tracer.where(kind="policy")) == 3
+
+
+def test_an_agent_is_ready_only_after_its_start_up_procedure_and_says_so_in_its_interface():
+    import json
+    from aaspire_mas.agent import NotReady
+
+    class Module(Agent):
+        kind = "resource"
+        protocols = (("bidding", "serviceProvider"),)
+
+        def __init__(self, address, reachable):
+            super().__init__(address)
+            self.reachable = reachable
+
+        async def prepare(self):
+            if not self.reachable:
+                raise NotReady("its module does not answer")
+
+        async def setup(self):
+            async def quote(request):
+                return b"{}"
+            await self.serve(f"cap/Filling/{self.address}", quote)
+
+        def describe(self):
+            return {"capabilities": ["Filling"]}
+
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            transport = runtime.transport
+            try:
+                await Module("down", False).start()
+            except NotReady as e:
+                refused = str(e)
+            up = Module("up", True)
+            await up.start()
+            interfaces = {json.loads(s.payload)["name"]: json.loads(s.payload) for s in await transport.latest("agent/*/interface")}
+            alive = await transport.alive_names()
+            served = await transport.providers("cap/**/Filling/**")
+            await up.stop()
+            after = json.loads((await transport.latest("agent/up/interface"))[0].payload)["state"]
+            return refused, interfaces, alive, served, after, runtime.tracer
+    refused, interfaces, alive, served, after, tracer = run(main(), SimClock())
+    assert refused == "its module does not answer" and alive == ["up"] and served
+    assert interfaces["down"]["state"] == "stopped" and interfaces["up"]["state"] == "ready"
+    up = interfaces["up"]
+    assert (up["kind"], up["serves"], up["capabilities"], up["inbox"]) == ("resource", ["cap/Filling/up"], ["Filling"], "agent/up/inbox")
+    assert up["protocols"] == [{"protocol": "bidding", "role": "serviceProvider"}] and after == "stopped"
+    assert [e["event"] for e in tracer.where(agent="down", kind="lifecycle")] == ["starting", "not ready"]
+
+
+def test_a_crashed_agent_tells_its_watchers():
+    async def main():
+        async with Runtime(tracer=MemoryTracer()):
+            agent, told = Agent("fragile"), []
+
+            class Work(OneShot):
+                async def run(self):
+                    raise RuntimeError("broke")
+
+            agent.watchers.append(lambda a, why: told.append((a.address, why)))
+            agent.add_behaviour(Work())
+            await agent.start()
+            await asyncio.sleep(0.1)
+            return told, agent.lifecycle
+    told, state = run(main(), SimClock())
+    assert told == [("fragile", "Work: RuntimeError: broke")] and state == "crashed"

@@ -72,7 +72,8 @@ def scenario(store, late_recorder: bool = False, clock=SimClock):
 def check(missed, pending, history, everything, produced, counts, late: bool):
     assert pending == 0                                                   # all acknowledged
     mine = [e for e in history if e["agent"] == "unit-agent"]
-    assert [e["kind"] for e in mine][:4] == ["lifecycle", "sent", "received", "conversation"]
+    assert [(e["kind"], e.get("event")) for e in mine][:5] == [("lifecycle", "starting"), ("lifecycle", "started"),
+                                                                ("sent", None), ("received", None), ("conversation", "ended")]
     assert {e["agent"] for e in history} == {"unit-agent", "echo"}        # the echo's handling of the unit too
     kept = {(e["agent"], e["run"], e["seq"]) for e in everything}
     made = {(e["agent"], e["run"], e["seq"]) for e in produced if e["agent"] != "recorder"}

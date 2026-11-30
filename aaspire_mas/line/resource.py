@@ -1,38 +1,53 @@
-"""A resource agent: one per module. It bids for the steps its module can carry out and carries out
-the steps it wins.
+"""A resource agent: one per module (and per shuttle). It answers for its module: quotes, proposals,
+bookings, and the steps it wins, creating a skill its module lacks when that is what it takes.
 
-Bidding: a call for proposals carries a required capability (a container of the product's Capability
-Description). The agent answers with its module's offer (``aas.offer``: the offered capability of
-that meaning whose properties cover the values, the skill that realizes it, whether the skill is
-built or only described, its arguments), or refuses with the reasons. A proposal is binding (VDI/VDE
-2193-2): from the proposal until the product agent decides (or the decision is late) and while it
-carries out a step it refuses, saying it is busy, so that the product agent asks again later: a
-module does one step at a time. A module's proposal says where a shuttle hands it the product (its
-``station``, set by the manager from the AASs).
+**Start-up** (``prepare``): its AAS must be a module's; its executor is made; its capability keys come
+from the vocabulary's taxonomy (``cap/Filling/BottomUpFilling/<agent>``: a query for
+``cap/**/Filling/**`` reaches it). **Ready** (``setup``): it serves its keys (calls for proposals and
+quote requests as queries), ``planning/<agent>`` when it can plan skills, and its booking list; it
+takes calls, decisions and bookings in its inbox; it publishes its state.
+
+**What it can do for a required capability** (``assess``), the same for a quote and a proposal:
+
+1. a built skill covers it: **Ready**, at the earliest start its booking list allows;
+2. a described skill covers it (saved by the skill editor, not built): **AfterReconfiguration**, its
+   setup first;
+3. no skill covers it but the requirement is a process capability and the agent has a planner: it
+   **plans** one (modplan, in a thread; kept per capability and values), and offers it
+   **AfterReconfiguration** with the planning and setup time; no plan: **CannotDo** with modplan's why;
+4. busy (a step running, a proposal waiting for its decision): **Busy**; the module unavailable:
+   **Unavailable**; otherwise **CannotDo** with the reasons.
+
+A refusal only for its own state (a full shuttle, custody) never makes it plan. The policy is asked
+before it offers (``offer``), reconfigures (``reconfigure``) and runs (``run``).
+
+**Nothing is created on a quote or a proposal**: a reconfiguration is done only when a proposal that
+needs one is accepted (the proposal is binding, VDI/VDE 2193-2). It is journaled as a decision (what,
+for which unit and step, planned or described), its window is placed after the confirmed bookings so it
+never takes the module from a unit already promised a slot, and ``Reconfigured`` tells the line that
+its quotes changed. A failed step is ``StepFailed``.
 
 Custody (vocabulary 0.7): the agent keeps which products its resource has, from the Receiving it
-carried out to the Releasing, and checks its capabilities' Pre constraints against it and against
-the product's state the call gives (``aas.offer``): only the shuttle that has a product transports
-it, a full one receives no other. Nothing in it is about shuttles. Custody is a lease: each call
-from the product's agent renews it, and it lapses after ``CUSTODY_SECONDS`` without one, so that a
-product agent that is gone does not hold its shuttle for ever.
-
-Carrying out: on acceptance, a skill that is only described is created first (``execute.reconfigure``,
-when the agent knows the AAS server and the module's management host; or ``reconfigurer``, e.g.
-``execute.simulated_reconfigure``), then the executor runs it, and the agent informs the product agent
-of the result or of the failure. A capability no skill realizes (Receiving, Releasing) is only its
-Posts: the custody changes, and the result says who holds the product now (its HeldBy).
+carried out to the Releasing, as a lease the product agent's calls renew (``CUSTODY_SECONDS``).
 """
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Awaitable, Callable
 
 from aaspire_mas import Agent, Match, OnMessage
+from aaspire_mas.agent import NotReady
+from aaspire_mas.protocols import bidding as i40
+from aaspire_mas.protocols.bookings import (BOOK, BOOKED, BOOKING, CANCEL, CONFIRM, DONE as BOOKING_DONE,
+                                            FAILED as BOOKING_FAILED, RENEW, STARTED, BookingList)
+from aaspire_mas.protocols.cnp import Awards, Calls, serve_calls
+from aaspire_mas.protocols.events import RECONFIGURED, STEP_FAILED, Events
+from aaspire_mas.protocols.quotes import (AFTER_RECONFIGURATION, BUSY, CANNOT_DO, QUOTE, QUOTING, READY,
+                                          REQUEST as REQUEST_QUOTE, UNAVAILABLE, Quote)
 
-from ..protocols import bidding as i40
-from .aas import HELD_BY, HOLDING, OCCUPANCY, AasServer, Offer, offer, state_element, state_of
-from .execute import Executor, Failed, reconfigure
+from .aas import HELD_BY, HOLDING, OCCUPANCY, AasServer, Offer, is_module, meanings, offer, state_element, state_of, submodel
+from .execute import Executor, Failed, rebuild, reconfigure
 
 ROLE = i40.PROVIDER
 # How long after the call's replyBy a proposal waits for its decision: the product agent decides once
@@ -40,6 +55,13 @@ ROLE = i40.PROVIDER
 DECISION_SECONDS = 300.0
 # How long a resource keeps a product in its custody without hearing from the product's agent.
 CUSTODY_SECONDS = 3600.0
+SETUP_SECONDS = 30.0              # a reconfiguration's time, until measured (D11)
+QUOTE_SECONDS = 60.0              # how long a quote is valid
+LAB = "https://smartproductionlab.aau.dk/semantics/"
+
+# A planner: (module, components, required capability container) -> the module's AAS with the planned
+# skill described and its capabilities derived, and the skill's name. modplan's by default (``plan_skill``).
+Planner = Callable[[dict, list[dict], dict], tuple[dict, str]]
 
 
 def refusal(reasons: list[str], busy: bool = False) -> list[dict]:
@@ -51,44 +73,126 @@ def refusal(reasons: list[str], busy: bool = False) -> list[dict]:
     return found
 
 
+def plan_skill(module: dict, components: list[dict], required: dict) -> tuple[dict, str]:
+    """modplan: the skill the module lacks for ``required``, planned and described, the module's
+    capabilities derived anew (as the skill service's plan with ``write``). NoPlan if there is none."""
+    from modplan.compose import compose
+    from modreg.match import local, read, values
+    from modreg.offer import capabilities
+    requirement = read(required)
+    if requirement is None or not requirement.meanings:
+        raise ValueError("the requirement names no capability")
+    composed = compose(module, components, local(requirement.meanings[0]), values(requirement))
+    return capabilities(composed.module, components), composed.name
+
+
+def capability_keys(module: dict, address: str) -> list[str]:
+    """The keys the module's offered capabilities are served under: each class's path in the vocabulary's
+    taxonomy, widest first (``cap/Filling/BottomUpFilling/<agent>``)."""
+    from modreg.match import lineage, local, offered
+    keys = []
+    for capability in offered(module):
+        for meaning in capability.meanings:
+            if meaning.startswith(LAB):
+                try:
+                    path = list(reversed(lineage(local(meaning))))
+                except Exception:                        # noqa: BLE001 (not in the vocabulary: its name alone)
+                    path = [local(meaning)]
+                key = "/".join(["cap", *path, address])
+                if key not in keys:
+                    keys.append(key)
+    return keys
+
+
+class Assessment:
+    """What the resource can do for one requirement (see the module's description)."""
+
+    def __init__(self, kind: str, offer: Offer | None = None, reasons: list[str] = (), setup: float = 0.0,
+                 planned: tuple[dict, str] | None = None, busy: bool = False):
+        self.kind, self.offer, self.reasons, self.setup, self.planned, self.busy = kind, offer, list(reasons), setup, planned, busy
+
+
 class ResourceAgent(Agent):
+    kind = "resource"
+    protocols = ((i40.BIDDING, ROLE), (QUOTING, ROLE), (BOOKING, ROLE))
+
     def __init__(self, address: str, module: dict, executor_for: Callable[[dict], Executor],
                  server: str | None = None, management_host: str | None = None,
-                 reconfigurer: Callable[["ResourceAgent"], Awaitable[list[str]]] | None = None, runtime=None):
+                 reconfigurer: Callable[["ResourceAgent"], Awaitable[list[str]]] | None = None,
+                 components: list[dict] | None = None, planner: Planner | None = None,
+                 setup_seconds: float = SETUP_SECONDS, runtime=None):
         super().__init__(address, runtime)
         self.module, self.executor_for = module, executor_for
-        self.executor = executor_for(module)
+        self.executor: Executor | None = None
         self.server, self.management_host, self.reconfigurer = server, management_host, reconfigurer
+        self.components, self.planner, self.setup_seconds = components, planner, setup_seconds
         self.proposed: dict[str, tuple[Offer, float]] = {}   # by conversation: proposed, not decided; until when
+        self.planned: dict[str, dict] = {}                   # by conversation: the module with a planned skill
+        self._plans: dict[str, tuple[dict, str] | str] = {}  # by requirement: a plan, or why there is none
         self.busy = False
+        self.available = True                                # the module can be used (else: Unavailable)
         self.station: tuple[float, float, float] | None = None   # where a shuttle hands it the product
         self.custody: dict[str, float] = {}    # the product agents whose products it has: until when
+        self.bookings = BookingList()
+        self.keys: list[str] = []
         self.log: list[str] = []
+        self.events = Events(self)
         self.context.update(resource=self.name)
 
     @property
     def name(self) -> str:
         return self.module["assetAdministrationShells"][0]["idShort"]
 
-    async def setup(self) -> None:
-        self.add_behaviour(Bidding())
-        self.add_behaviour(Award())
-
     def note(self, line: str) -> None:
         self.log.append(line)
 
-    async def reconfigure(self, skill: str) -> list[str]:
-        """Create on the module what its AAS describes and its program lacks (``skill`` among it), and
-        take the AAS as it is afterwards; what was done."""
-        if self.reconfigurer is not None:
-            return await self.reconfigurer(self)
-        if not (self.server and self.management_host):
-            raise Failed(f"{skill} is only described, and {self.name} cannot reconfigure its module")
-        done = await asyncio.to_thread(reconfigure, self.server, self.name, self.management_host)
-        self.module = await asyncio.to_thread(AasServer(self.server).environment,
-                                              self.module["assetAdministrationShells"][0]["id"])
-        self.executor = self.executor_for(self.module)
-        return done
+    # Start-up and interface ---------------------------------------------------------------------------
+
+    async def prepare(self) -> None:
+        if not is_module(self.module):
+            raise NotReady(f"{self.name}'s AAS is not a module's")
+        try:
+            self.executor = self.executor_for(self.module)
+        except Exception as e:                           # noqa: BLE001 (it runs, its module cannot be used)
+            self.available = False
+            self.note(f"no executor: {type(e).__name__}: {e}")
+        self.keys = capability_keys(self.module, self.address)
+
+    async def setup(self) -> None:
+        for behaviour in (Calls(), Awards(), Bookings()):
+            self.add_behaviour(behaviour)
+        for key in self.keys:
+            await serve_calls(self, key)
+        if self.can_plan:
+            await serve_calls(self, f"planning/{self.address}")
+        await self.serve(f"resource/{self.address}/bookings", self._bookings)
+        self.publishes(f"resource/{self.address}/state", f"events/{RECONFIGURED}/{self.address}",
+                       f"events/{STEP_FAILED}/{self.address}")
+        await self.publish_state()
+
+    @property
+    def can_plan(self) -> bool:
+        return self.planner is not None and (self.components is not None or self.server is not None)
+
+    def describe(self) -> dict:
+        skills = submodel(self.module, "Skills")
+        return {"resource": self.name, "capabilities": self.keys, "planning": self.can_plan,
+                "skills": [{"name": s["idShort"], "deployment": next((e.get("value") for e in s.get("value") or []
+                                                                     if e.get("idShort") == "Deployment"), None)}
+                           for s in (skills or {}).get("submodelElements") or [] if isinstance(s.get("value"), list)],
+                "station": self.station}
+
+    async def publish_state(self) -> None:
+        now = self.clock.now()
+        state = {"resource": self.name, "available": self.available, "busy": self.busy, "time": now,
+                 "holds": sorted(self.holds()), "bookings": [b.__dict__ for b in self.bookings.live(now)]}
+        await self.runtime.transport.publish(f"resource/{self.address}/state", json.dumps(state).encode(),
+                                             keep=True, history=1)
+
+    async def _bookings(self, request) -> bytes:
+        return json.dumps([b.__dict__ for b in self.bookings.live(self.clock.now())]).encode()
+
+    # Custody ------------------------------------------------------------------------------------------
 
     def holds(self) -> set[str]:
         """The product agents whose products it has (a lapsed lease no longer counts)."""
@@ -111,78 +215,210 @@ class ResourceAgent(Agent):
         now = self.clock.now()
         for conversation in [c for c, (_, until) in self.proposed.items() if until < now]:
             del self.proposed[conversation]
+            self.planned.pop(conversation, None)
         return bool(self.proposed)
 
+    # What it can do -----------------------------------------------------------------------------------
 
-class Bidding(OnMessage):
-    matches = Match(type=i40.CALL)
+    async def assess(self, required: dict, product: str, given: dict) -> Assessment:
+        if not self.available:
+            return Assessment(UNAVAILABLE, reasons=[f"{self.name} is unavailable"])
+        found = offer(self.module, required, self.state(product, given), frozenset({OCCUPANCY}))
+        if isinstance(found, Offer):
+            found.station = self.station
+            if not found.built and (refused := self.permitted("offer", resource=self.name, skill=found.skill, built=False)):
+                return Assessment(CANNOT_DO, reasons=[refused])
+            return Assessment(READY if found.built else AFTER_RECONFIGURATION, found,
+                              setup=0.0 if found.built else self.setup_seconds)
+        if found.busy or not self.can_plan or not self._process(required):
+            return Assessment(CANNOT_DO, reasons=list(found), busy=found.busy)
+        if refused := self.permitted("reconfigure", resource=self.name, planned=True):
+            return Assessment(CANNOT_DO, reasons=[*found, refused])
+        planned = await self._plan(required)
+        if isinstance(planned, str):
+            return Assessment(CANNOT_DO, reasons=[*found, f"no skill planned: {planned}"])
+        module, skill = planned
+        again = offer(module, required, self.state(product, given), frozenset({OCCUPANCY}))
+        if not isinstance(again, Offer):
+            return Assessment(CANNOT_DO, reasons=[*found, f"{skill} planned, and still: {'; '.join(again)}"])
+        again.station = self.station
+        return Assessment(AFTER_RECONFIGURATION, again, setup=self.setup_seconds, planned=planned)
 
-    async def handle(self, call: i40.I40Message) -> None:
-        agent: ResourceAgent = self.agent
-        if i40.expired(call, agent.clock.now()):
-            return
+    @staticmethod
+    def _process(required: dict) -> bool:
+        """A process capability (one a product requires of a module), not custody or transport."""
+        from aaspire_mas.line.aas import at
+        meaning = next(iter(meanings(at(required, "Capability"))), "")
+        return meaning.rsplit("/", 1)[-1] not in ("Receiving", "Releasing", "Transporting", "Buffering")
+
+    async def _plan(self, required: dict) -> tuple[dict, str] | str:
+        """A skill planned for ``required`` (kept per requirement), or why there is none."""
+        key = json.dumps(required, sort_keys=True)
+        if key not in self._plans:
+            try:
+                if self.components is None:
+                    from modsync.sources import load
+                    _, self.components = await asyncio.to_thread(load, self.server, self.name)
+                self._plans[key] = await asyncio.to_thread(self.planner, self.module, self.components, required)
+                self.note(f"planned {self._plans[key][1]}")
+            except Exception as e:                       # noqa: BLE001 (NoPlan and the planner's errors: why)
+                self._plans[key] = f"{type(e).__name__}: {e}"
+        return self._plans[key]
+
+    # The contract net ---------------------------------------------------------------------------------
+
+    async def propose(self, call: i40.I40Message) -> i40.I40Message | None:
+        if i40.expired(call, self.clock.now()):
+            return None
         if not call.elements:
-            await self.send(call.answer(i40.NOT_UNDERSTOOD, [], ROLE))
-            return
-        found = offer(agent.module, call.elements[0], agent.state(call.sender, state_of(call.elements[1:])),
-                      frozenset({OCCUPANCY}))
-        if isinstance(found, Offer) and (agent.busy or agent.reserved()):
-            answer = call.answer(i40.REFUSE, refusal([f"{agent.name} is busy with another step"], busy=True), ROLE)
-        elif isinstance(found, Offer):
-            found.station = agent.station
-            until = (call.reply_by / 1000 if call.reply_by else agent.clock.now()) + DECISION_SECONDS
-            agent.proposed[call.conversation] = (found, until)
-            answer = call.answer(i40.PROPOSAL, [found.element()], ROLE)
-            agent.note(f"proposed {found.skill} for {call.conversation}")
-        else:
-            answer = call.answer(i40.REFUSE, refusal(found, found.busy), ROLE)
-        await self.send(answer)
+            return call.answer(i40.NOT_UNDERSTOOD, [], ROLE)
+        found = await self.assess(call.elements[0], call.sender, state_of(call.elements[1:]))
+        if found.offer is not None and (self.busy or self.reserved()):
+            return call.answer(i40.REFUSE, refusal([f"{self.name} is busy with another step"], busy=True), ROLE)
+        if found.offer is None:
+            return call.answer(i40.REFUSE, refusal(found.reasons, found.busy), ROLE)
+        until = (call.reply_by / 1000 if call.reply_by else self.clock.now()) + DECISION_SECONDS
+        self.proposed[call.conversation] = (found.offer, until)
+        if found.planned is not None:
+            self.planned[call.conversation] = found.planned[0]
+        self.note(f"proposed {found.offer.skill} for {call.conversation}")
+        return call.answer(i40.PROPOSAL, [found.offer.element()], ROLE)
 
+    async def answer(self, message: i40.I40Message) -> i40.I40Message | None:
+        """A request served under its keys that is not a call: a quote request."""
+        if message.type != REQUEST_QUOTE or not message.elements:
+            return message.answer(i40.NOT_UNDERSTOOD, [], ROLE)
+        return message.answer(QUOTE, [(await self.quote(message)).element()], ROLE)
 
-class Award(OnMessage):
-    matches = Match(type=(i40.ACCEPT, i40.REJECT))
+    async def quote(self, request: i40.I40Message) -> Quote:
+        """What it could do for the requested step and when: nothing reserved."""
+        given = state_of(request.elements[1:])
+        after = float(given.pop("EarliestArrival", 0.0) or 0.0)
+        duration = float(given.pop("Duration", 0.0) or 0.0)
+        found = await self.assess(request.elements[0], request.sender, given)
+        now = self.clock.now()
+        quote = Quote(found.kind, self.name, self.address, valid_until=now + QUOTE_SECONDS, reasons=found.reasons)
+        if found.offer is not None:
+            quote.skill, quote.arguments, quote.station = found.offer.skill, dict(found.offer.arguments), found.offer.station
+            quote.duration, quote.setup = duration, found.setup
+            quote.earliest = self.bookings.earliest(found.setup + duration, after, now, unit=request.sender)
+            if self.busy or quote.earliest > max(after, now):
+                quote.kind = BUSY if found.kind == READY else found.kind
+        return quote
 
-    async def handle(self, decision: i40.I40Message) -> None:
-        agent: ResourceAgent = self.agent
-        proposed, _ = agent.proposed.pop(decision.conversation, (None, 0.0))
-        if decision.type == i40.REJECT:
-            return
-        if proposed is None:                 # accepted after the proposal lapsed
-            await self.send(decision.answer(i40.FAILED, refusal([f"{agent.name}'s proposal had lapsed"]), ROLE))
-            return
-        agent.busy = True
-        agent.spawn(self.carry_out(decision, proposed), "carry out")
+    async def rejected(self, decision: i40.I40Message) -> None:
+        self.proposed.pop(decision.conversation, None)
+        self.planned.pop(decision.conversation, None)
 
-    async def carry_out(self, decision: i40.I40Message, proposed: Offer) -> None:
-        agent: ResourceAgent = self.agent
+    async def perform(self, accept: i40.I40Message) -> list[dict]:
+        proposed, _ = self.proposed.pop(accept.conversation, (None, 0.0))
+        planned = self.planned.pop(accept.conversation, None)
+        if proposed is None:                                 # accepted after the proposal lapsed
+            raise Failed(f"{self.name}'s proposal had lapsed")
+        unit, step = accept.context.get("unit", accept.sender), accept.context.get("step", "")
+        self.busy = True
+        await self.publish_state()
         done: list[str] = []
         try:
-            results = {}
             if proposed.skill:
                 if not proposed.built:
-                    done = await agent.reconfigure(proposed.skill)
-                    agent.note(f"reconfigured for {proposed.skill}: {'; '.join(done)}")
-                results = (await agent.executor.run(proposed, session=decision.conversation)).results
+                    done = await self._reconfigure(proposed, planned, unit, step)
+                if refused := self.permitted("run", resource=self.name, skill=proposed.skill, arguments=proposed.arguments):
+                    raise Failed(refused)
+                self.bookings.mark(unit, step, STARTED)
+                results = (await self.executor.run(proposed, session=accept.conversation)).results
+            else:
+                results = {}
             values = [{"modelType": "Property", "idShort": k, "valueType": "xs:string", "value": str(v)}
                       for k, v in results.items()]
             elements = [{"modelType": "SubmodelElementCollection", "idShort": "Result", "value": [
                 {"modelType": "Property", "idShort": "Skill", "valueType": "xs:string", "value": proposed.skill},
-                {"modelType": "Property", "idShort": "Reconfigured", "valueType": "xs:boolean",
-                 "value": str(bool(done)).lower()},
+                {"modelType": "Property", "idShort": "Reconfigured", "valueType": "xs:boolean", "value": str(bool(done)).lower()},
                 {"modelType": "SubmodelElementCollection", "idShort": "Results", "value": values}]}]
-            if HOLDING in proposed.effects:               # the custody changes: who has the product now
+            if HOLDING in proposed.effects:                  # the custody changes: who has the product now
                 if proposed.effects[HOLDING]:
-                    agent.custody[decision.sender] = agent.clock.now() + CUSTODY_SECONDS
+                    self.custody[accept.sender] = self.clock.now() + CUSTODY_SECONDS
                 else:
-                    agent.custody.pop(decision.sender, None)
-                elements.append(state_element({HELD_BY: agent.name if proposed.effects[HOLDING] else ""}))
-            answer = decision.answer(i40.DONE, elements, ROLE)
-            agent.note(f"carried out {proposed.skill or proposed.capability} for {decision.conversation}")
-        except Exception as e:                       # noqa: BLE001 (the product agent is told why)
-            answer = decision.answer(i40.FAILED, [{"modelType": "MultiLanguageProperty", "idShort": "Reason",
-                                                   "value": [{"language": "en", "text": f"{type(e).__name__}: {e}"[:500]}]}], ROLE)
-            agent.note(f"failed {proposed.skill} for {decision.conversation}: {e}")
+                    self.custody.pop(accept.sender, None)
+                elements.append(state_element({HELD_BY: self.name if proposed.effects[HOLDING] else ""}))
+            self.bookings.mark(unit, step, BOOKING_DONE)
+            self.note(f"carried out {proposed.skill or proposed.capability} for {accept.conversation}")
+            return elements
+        except Exception as e:
+            self.bookings.mark(unit, step, BOOKING_FAILED)
+            self.note(f"failed {proposed.skill} for {accept.conversation}: {e}")
+            await self.events.publish(STEP_FAILED, skill=proposed.skill, unit=str(unit), error=f"{type(e).__name__}: {e}"[:300])
+            raise
         finally:
-            agent.busy = False
-        await self.send(answer)
+            self.busy = False
+            await self.publish_state()
 
+    # Reconfiguration ----------------------------------------------------------------------------------
+
+    async def _reconfigure(self, proposed: Offer, planned: dict | None, unit: str, step: str) -> list[str]:
+        """Create the accepted skill on the module (planned by this agent, or described in its AAS)."""
+        if refused := self.permitted("reconfigure", resource=self.name, skill=proposed.skill, planned=planned is not None):
+            raise Failed(refused)
+        self.decide(f"reconfigure for {proposed.skill}", proposed.skill,
+                    alternatives=["reconfigure now", "refuse"], criteria="a proposal that needs it was accepted (binding)",
+                    planned=planned is not None, unit=str(unit), step=step)
+        if planned is not None:
+            self.module = planned                            # the planned skill described in the AAS
+        done = await self.reconfigure(proposed.skill)
+        self.note(f"reconfigured for {proposed.skill}: {'; '.join(done)}")
+        self._plans.clear()                                  # what it offers changed
+        self.keys = capability_keys(self.module, self.address)
+        await self.events.publish(RECONFIGURED, skill=proposed.skill, planned=planned is not None)
+        return done
+
+    async def reconfigure(self, skill: str) -> list[str]:
+        """Create on the module what its AAS describes and its program lacks (``skill`` among it), and
+        take the AAS as it is afterwards; what was done."""
+        if self.reconfigurer is not None:
+            return await self.reconfigurer(self)
+        if not self.management_host:
+            raise Failed(f"{skill} is only described, and {self.name} cannot reconfigure its module")
+        if self.components is not None:                  # the module as this agent holds it (a planned skill)
+            before = self.module
+            done, self.module = await asyncio.to_thread(rebuild, before, self.components, self.management_host)
+            if self.server:
+                from modsync.sources import store
+                done.append(f"recorded: {await asyncio.to_thread(store, self.server, self.module, before)}")
+        elif self.server:
+            done = await asyncio.to_thread(reconfigure, self.server, self.name, self.management_host)
+            self.module = await asyncio.to_thread(AasServer(self.server).environment,
+                                                  self.module["assetAdministrationShells"][0]["id"])
+        else:
+            raise Failed(f"{skill} is only described, and {self.name} cannot reconfigure its module")
+        self.executor = self.executor_for(self.module)
+        return done
+
+    # Bookings -----------------------------------------------------------------------------------------
+
+    async def booking(self, message: i40.I40Message) -> i40.I40Message:
+        values = {e.get("idShort"): e.get("value") for e in message.elements}
+        now = self.clock.now()
+        try:
+            if message.type == BOOK:
+                booked, conflicts = self.bookings.book(str(values.get("Unit") or message.sender), message.sender,
+                                                       str(values.get("Step") or ""), float(values["Start"]),
+                                                       float(values["Duration"]), now,
+                                                       str(values.get("Tentative", "true")).lower() == "true")
+            elif message.type == RENEW:
+                booked, conflicts = self.bookings.renew(str(values["BookingId"]), now), []
+            elif message.type == CONFIRM:
+                booked, conflicts = self.bookings.confirm(str(values["BookingId"])), []
+            else:
+                booked, conflicts = self.bookings.cancel(str(values["BookingId"])), []
+        except (KeyError, ValueError, TypeError) as e:
+            return message.answer(i40.REFUSE, refusal([f"{type(e).__name__}: {e}"]), ROLE)
+        await self.publish_state()
+        return message.answer(BOOKED, [booked.element(), {"modelType": "SubmodelElementCollection", "idShort": "Conflicts",
+                                                         "value": [c.element() for c in conflicts]}], ROLE)
+
+
+class Bookings(OnMessage):
+    matches = Match(protocol=BOOKING, type=(BOOK, RENEW, CONFIRM, CANCEL))
+
+    async def handle(self, message: i40.I40Message) -> None:
+        await self.send(await self.agent.booking(message))
