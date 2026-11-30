@@ -10,8 +10,8 @@ whoever built it, with the helpers of the plan check (``modreg.plancheck``) and 
   set). The container is what a call for proposals carries.
 - An **offer** is what a resource answers with: the offered capability of the same meaning (or of
   a narrower one: a module that fills bottom-up fills) whose properties meet the required values
-  (``modreg.match``; a property it says nothing about is not asked, and its constraints the agent
-  checks against the state, below), the skill that realizes it, whether that skill is built
+  (``modreg.match``; a property it says nothing about is not asked, and its conditions in the execution
+  model the agent checks against the state, below), the skill that realizes it, whether that skill is built
   (``Deployment``: it runs now) or only described (a reconfiguration creates it first), and the
   skill's arguments: each input of its Start command given the required value of the same meaning.
   Of several, one of the same meaning before a narrower one, and a built skill before one a
@@ -22,10 +22,10 @@ whoever built it, with the helpers of the plan check (``modreg.plancheck``) and 
 - A **transport** is asked for as a product asks for a step: a required Transporting with the
   target pose (TargetX, TargetY, TargetRz); a shuttle offers it (modreg.planar).
 - **Custody** (vocabulary 0.7): a resource that carries or holds a container has it from Receiving
-  to Releasing. An offered capability's Pre constraints are checked against the state the call
+  to Releasing. An offered capability's Pre conditions (in the execution model) are checked against the state the call
   gives: the product's (HeldBy, as its agent sends it) and the resource's (Holding: it has this
   product; Occupancy: how many it has), a named operand being a value of the capability (Capacity).
-  A constraint about a state nobody gives is not checked. What fails only on the resource's own
+  A condition on a state nobody gives is not checked. What fails only on the resource's own
   changing state (Occupancy) is a refusal for now (busy), the rest for good. A capability no skill
   realizes whose Posts are about custody only (Receiving, Releasing) the agent carries out itself.
 """
@@ -38,6 +38,7 @@ import operator
 import urllib.parse
 import urllib.request
 
+from modplan import execution
 from modreg.match import Capability, evaluate, offered, read
 from modreg.plancheck import at, children, number, resolve, semantic_ids, shell_of
 
@@ -173,30 +174,58 @@ class Refusal(list):
     busy = False
 
 
-def constraints(container: dict) -> list[tuple[str, str, str, object]]:
-    """An offered capability's constraints: (kind, the meaning of the property it is about, the
-    operator, the operand: a value, or the value of the capability's property it names)."""
-    from modplan.expression import parse
+_READINGS: dict[int, tuple[dict, execution.Reading]] = {}       # a module's AAS (by identity) and what the execution model says in it
+OPERATORS = {"equal": "=", "notEqual": "!=", "less": "<", "lessOrEqual": "<=", "greater": ">", "greaterOrEqual": ">=",
+             "assign": "=", "increase": "+=", "measured": "measured", "unchanged": "unchanged"}
+
+
+def reading(module: dict) -> execution.Reading:
+    """What the execution model says in a module's AAS (``modplan.execution.read``), read once for as long as the AAS is the same."""
+    held = _READINGS.get(id(module))
+    if held is None or held[0] is not module:
+        held = _READINGS[id(module)] = (module, execution.read(module))
+        while len(_READINGS) > 64:
+            del _READINGS[next(iter(_READINGS))]
+    return held[1]
+
+
+def constraints(module: dict, container: dict) -> list[tuple[str, str, str, object]]:
+    """An offered capability's constraints, from its conditions and effects in the execution model: (kind, the meaning of the
+    property of the state it is about, the operator, the operand: a value, or the value of the capability's property it names).
+    Pre and Invariant are the conditions of those phases, Post the End effects; a term whose operand is no value (a formula, a
+    parameter of the skill) is left out."""
+    path = next((f"CapabilityDescription/{held['idShort']}/{box['idShort']}"
+                 for held in children(submodel(module, "CapabilityDescription")) for box in children(held) if box is container), None)
+    found = next((c for c in reading(module).capabilities if c.path == path), None)
+    if found is None:
+        return []
     props = {c["idShort"]: at(c, "Value") or {} for c in children(at(container, "PropertySet"))}
-    found = []
-    for record in children(at(container, "CapabilityRelations", "ConstraintSet")):
-        kind = (at(record, "PropertyConditionalType") or {}).get("value")
-        has = [r for r in children(at(record, "ConstraintPropertyRelations")) if r.get("second")]
-        if kind is None or not has:
-            continue
-        expression = parse(at(record, "BasicConstraint")["value"], kind)
-        about = next(iter(meanings(props.get(has[0]["second"]["keys"][-2]["value"]))), None)
-        operand = _typed(props.get(expression.named)) if expression.named else expression.operand
-        if about is not None:
-            found.append((kind, about, expression.op, operand))
-    return found
+    properties = f"{found.path}/PropertySet/"
+
+    def value(operand):
+        if isinstance(operand, execution.Literal):
+            return operand.value
+        if isinstance(operand, execution.Element) and operand.path.startswith(properties):
+            return _typed(props.get(operand.path[len(properties):].split("/")[0]))
+        return None
+
+    def terms(held, kind):
+        for term in held:
+            if isinstance(term, execution.And):
+                yield from terms(term.terms, kind)
+            elif isinstance(term, (execution.Condition, execution.Effect)) and term.property and term.op in OPERATORS:
+                operand = value(term.operand)
+                if operand is not None or term.op in ("unchanged", "measured"):
+                    yield kind, term.property, OPERATORS[term.op], operand
+
+    return [*terms(found.pre, "Pre"), *terms(found.invariant, "Invariant"), *terms(found.end, "Post")]
 
 
-def unmet(container: dict, state: dict[str, object]) -> list[tuple[str, str]]:
+def unmet(module: dict, container: dict, state: dict[str, object]) -> list[tuple[str, str]]:
     """The Pre constraints the state breaks: (meaning, as written). Those about a state not given
     are not checked."""
     found = []
-    for kind, about, op, operand in constraints(container):
+    for kind, about, op, operand in constraints(module, container):
         if kind != "Pre" or about not in state or op not in COMPARE:
             continue
         try:
@@ -224,12 +253,12 @@ def offer(module: dict, required: dict, state: dict[str, object] | None = None,
             reasons += missing
             waiting.append(False)
             continue
-        broken = unmet(container, state or {})
+        broken = unmet(module, container, state or {})
         if broken:
             reasons += [f"{container['idShort']} needs {text}" for _, text in broken]
             waiting.append(all(about in changing for about, _ in broken))
             continue
-        effects = {about: operand for kind, about, op, operand in constraints(container) if kind == "Post" and op == "="}
+        effects = {about: operand for kind, about, op, operand in constraints(module, container) if kind == "Post" and op == "="}
         skills = [s for r in candidate.capability.realized_by if (s := resolve([module], r))]
         if not skills and effects and set(effects) <= CUSTODY and _available(container):
             found.append((not candidate.exact, False, Offer(name, container["idShort"], "", True, effects=effects)))
