@@ -15,6 +15,7 @@ import asyncio
 from typing import Callable
 
 from aaspire_mas import Agent, OneShot
+from aaspire_mas.agent import NOTHING
 from aaspire_mas.protocols.events import ADMITTED, BATCH_DONE, Events
 from aaspire_mas.supervisor import TRANSIENT, Child, Supervisor
 
@@ -53,6 +54,8 @@ class BatchAgent(Agent):
 
 
 class Admit(OneShot):
+    matches = NOTHING
+
     async def run(self) -> None:
         batch: BatchAgent = self.agent
         running: set[asyncio.Task] = set()

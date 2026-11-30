@@ -265,3 +265,29 @@ def test_modplan_plans_the_missing_skill_or_says_why_not(line):
                                               for r in bounded.reasons), bounded.reasons
     assert bare.kind == "CannotDo" and any("no skill planned: NoPlan" in r for r in bare.reasons), bare.reasons
     assert unchanged                                                     # a quote created nothing
+
+
+def test_a_resource_serving_two_keys_of_one_call_answers_it_once(line):
+    """A query meeting two of a resource's keys reaches it twice: it proposes once, so the initiator
+    never takes a busy refusal for its answer while the resource holds a proposal."""
+    modules, products, _ = line
+    from aaspire_mas.line.aas import steps
+
+    async def main():
+        async with Runtime():
+            filling = start_resources({"FillingModuleAAS": modules["FillingModuleAAS"]})[0]
+            await filling.start()
+            from aaspire_mas.protocols.cnp import serve_calls
+            await serve_calls(filling, "cap/Filling/Second/fillingmoduleaas")      # a second key the call meets
+            product = Agent("vial-1")
+            await product.start()
+            required = steps(products["Vial2mLAAS"])[0].required
+            rounds = []
+            for _ in range(20):
+                round_ = await Initiator(product).call([required, state_element({})], key="cap/**/Filling/**", seconds=2)
+                rounds.append((len(round_.proposals), len(round_.refusals)))
+                await round_.reject()
+            await asyncio.sleep(0.1)                                         # the last rejection delivered
+            return rounds, filling.proposed
+    rounds, held = run(main(), SimClock())
+    assert rounds == [(1, 0)] * 20 and held == {}

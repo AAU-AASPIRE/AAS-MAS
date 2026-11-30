@@ -38,8 +38,9 @@ class Child:
     restart: str = PERMANENT
     intensity: int = 3
     period: float = 60.0
-    backoff: float = 2.0
+    backoff: float = 2.0                  # the first retry's wait; doubled after each failure, up to max_backoff
     max_backoff: float = 60.0
+    wait: float = 0.0
     agent: Agent | None = None
     restarts: list[float] = field(default_factory=list)
     ended: bool = False
@@ -81,11 +82,14 @@ class Supervisor(Agent):
         child.agent = agent
         try:
             await agent.start()
-        except NotReady as e:
-            self.trace("lifecycle", event="child not ready", child=child.name, why=str(e))
-            if child.restart != TEMPORARY:
-                self.spawn(self._retry(child, child.backoff), f"retry {child.name}")
+        except Exception as e:                        # noqa: BLE001 (NotReady, or a start that failed)
+            why = str(e) if isinstance(e, NotReady) else f"{type(e).__name__}: {e}"
+            self.trace("lifecycle", event="child not ready", child=child.name, why=why)
+            if child.restart != TEMPORARY and not child.ended:
+                child.wait = min(child.wait * 2, child.max_backoff) if child.wait else child.backoff
+                self.spawn(self._retry(child, child.wait), f"retry {child.name}")
             return None
+        child.wait = 0.0
         self.trace("lifecycle", event="restarted" if previous else "spawned", child=child.name, run=agent._chain.run,
                    **({"previous_run": previous._chain.run} if previous else {}))
         return agent
@@ -94,10 +98,7 @@ class Supervisor(Agent):
         await self.clock.sleep(wait)
         if child.ended or (child.agent and child.agent.running):
             return
-        agent = await self._start(child, previous=child.agent)
-        if agent is None:
-            return
-        child.backoff = min(child.backoff * 2, child.max_backoff)
+        await self._start(child, previous=child.agent)
 
     def _crashed(self, agent: Agent, why: str) -> None:
         child = next((c for c in self.children.values() if c.agent is agent), None)
@@ -133,7 +134,11 @@ class Supervisor(Agent):
         del self.children[name]
 
     async def stop(self) -> None:
+        # A child that stops last (the recorder) is left to the runtime: it stops it once every other
+        # agent's last entries are in the journal.
         for child in list(self.children.values()):
+            if child.agent is not None and getattr(child.agent, "last", False):
+                continue
             child.ended = True
             if child.agent is not None and child.agent.running:
                 await child.agent.stop()
@@ -146,6 +151,7 @@ class Supervisor(Agent):
         async for sample in self._alive:
             name = sample.key
             if sample.kind == DELETE:
+                await self.clock.sleep(0.5)               # a stop's last interface may come just after its token
                 interface = await transport.latest(f"agent/{name}/interface")
                 state = json.loads(interface[0].payload).get("state") if interface else None
                 if state != "stopped":

@@ -130,6 +130,11 @@ class NotReady(Exception):
     """An agent's start-up procedure found something that must hold first (its reason)."""
 
 
+def NOTHING(message: I40Message) -> bool:
+    """The filter of a behaviour that reads no messages (its mailbox stays empty)."""
+    return False
+
+
 class Behaviour:
     """What an agent does, as a task of its own. ``matches`` (on the class) or ``filter`` (given)
     says which messages come to its mailbox; none: every message no conversation takes. A behaviour
@@ -355,6 +360,7 @@ class Agent:
         self._subscribes: list[str] = []
         self._publishes: list[str] = []
         self._handles: list = []                       # servers and subscriptions, closed at stop
+        self._stop_asked = False
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.address}>"
@@ -423,27 +429,42 @@ class Agent:
         runtime.agents[self.address] = self
         self._chain = Chain()                                # a new run: its own chain
         self.crashed = None
+        self._stop_asked = False
         self._inbox = await runtime.transport.inbox(self.address)
         self.publishes(f"agent/{self.address}/interface")
         await self._announce(STARTING)
         self.trace("lifecycle", event="starting")
         try:
             await self.prepare()
-        except Exception as e:
+            if self._stop_asked:
+                raise NotReady("stopped while it started")
+            self.running = True
+            await self.setup()
+            self._token = await runtime.transport.declare_alive(self.address)
+        except BaseException as e:                       # not ready, failed, or cancelled: nothing left behind
+            self.running = False
             self.trace("lifecycle", event="not ready", why=f"{type(e).__name__}: {e}")
-            await self._closed()
-            await self._announce(STOPPED)
-            runtime.agents.pop(self.address, None)
+            await self._abandon()
             raise
-        self.running = True
-        await self.setup()
-        self._token = await runtime.transport.declare_alive(self.address)
         await self._announce(READY)
         self.trace("lifecycle", event="started")
         self.spawn(self._read(), "inbox", fresh=True)
         for behaviour in self.behaviours:
             if behaviour._task is None:
                 behaviour._start()
+
+    async def _abandon(self) -> None:
+        """A start given up: what it spawned cancelled, what it declared taken back, its interface stopped."""
+        tasks = [t for t in self._tasks if t is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self._closed()
+        if self._token is not None:
+            await self._token.close()
+            self._token = None
+        await self._announce(STOPPED)
+        self.runtime.agents.pop(self.address, None)
 
     async def _closed(self) -> None:
         for handle in reversed(self._handles):
@@ -462,6 +483,7 @@ class Agent:
 
     async def stop(self) -> None:
         if not self.running:
+            self._stop_asked = True                      # while it starts: it does not become ready
             return
         self.running = False
         me = asyncio.current_task()

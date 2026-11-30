@@ -155,3 +155,53 @@ def test_a_batch_admits_its_units_up_to_the_wip_limit():
     admissions = tracer.where(agent="batch-1", kind="decision", what="admission")
     assert [a["on_line"] for a in admissions] == [0, 0, 0]                  # one at a time: each after the one before
     assert [e.kind for e in events] == [ADMITTED, ADMITTED, ADMITTED, BATCH_DONE]
+
+
+def test_the_back_off_doubles_while_a_child_is_not_ready():
+    class Never(Agent):
+        async def prepare(self):
+            raise NotReady("never")
+
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            supervisor = Supervisor()
+            await supervisor.start()
+            started = supervisor.clock.monotonic()
+            await supervisor.supervise(Child("never", lambda previous: Never("never"), backoff=1.0, max_backoff=8.0))
+            await asyncio.sleep(40)
+            times = [e["time"] for e in runtime.tracer.where(agent="supervisor", event="child not ready")]
+            return [round(t - times[0]) for t in times]
+    assert run(main(), SimClock())[:6] == [0, 1, 3, 7, 15, 23]                 # 1, 2, 4, 8, 8 s
+
+
+def test_a_product_agent_that_crashes_mid_step_is_restarted_and_quarantines_its_unit(monkeypatch):
+    """The Order crashes after a step was accepted (its result never came): its supervisor restarts it
+    (transient), the new incarnation finds the step in question and sends the unit to quarantine."""
+    from aaspire_mas.line import product as products
+    from aaspire_mas.supervisor import TRANSIENT
+    crashed = []
+
+    async def crashing_attempt(self, name, required):
+        agent = self.agent
+        if not crashed:
+            crashed.append(name)
+            agent.current = name
+            agent.trace("step", event="accepted", node=name, resource="FillingModuleAAS")
+            raise RuntimeError("the agent's process faltered")
+        raise AssertionError("not asked again: the unit is in quarantine")
+    monkeypatch.setattr(products.Order, "attempt", crashing_attempt)
+
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            supervisor = Supervisor()
+            await supervisor.start()
+            first = await supervisor.supervise(Child("vial-1", lambda previous: products.ProductAgent(
+                "vial-1", VIAL, previous=previous), restart=TRANSIENT))
+            await asyncio.sleep(2)
+            now = supervisor.children["vial-1"].agent
+            await asyncio.wait_for(now.finished.wait(), 10)
+            return first, now, runtime.tracer
+    first, now, tracer = run(main(), SimClock())
+    assert now is not first and now.unit == first.unit
+    assert [(d.step, d.outcome) for d in now.history] == [("Filling", "quarantine")]
+    assert tracer.where(agent="supervisor", kind="decision", chosen="restart")

@@ -49,6 +49,7 @@ from typing import Callable
 import uuid
 
 from aaspire_mas import Agent, OneShot
+from aaspire_mas.agent import NOTHING
 from aaspire_mas.protocols.cnp import Initiator, LateProposals, Round
 
 from ..protocols import bidding as i40
@@ -173,8 +174,11 @@ class ProductAgent(Agent):
 
 
 class Order(OneShot):
+    matches = NOTHING                                    # its messages come to its rounds' conversations
+
     async def run(self) -> None:
         agent: ProductAgent = self.agent
+        crashed = False
         try:
             if agent.in_question is not None:                # restarted in the middle of a step (D17)
                 agent.history.append(Done(agent.in_question, outcome="quarantine",
@@ -189,15 +193,24 @@ class Order(OneShot):
                         done = await self.attempt(step.name, step.required)
                     if done.outcome != "done":
                         break
+        except Exception:
+            crashed = True                     # its supervisor restarts it: the unit is not finished
+            raise
         finally:
-            if agent.held_by:                  # the product is off its carrier: the carrier is free
-                with agent.correlated(step=RELEASE):
-                    agent.history.append(await self.custody(RELEASE))
-            if agent.report_to:
-                orderer, conversation = agent.report_to
-                await self.send(i40.I40Message(i40.DONE if agent.complete else i40.FAILED, agent.address, orderer,
-                                               conversation, agent.record(), ROLE, protocol=ORDERING))
-            agent.finished.set()
+            if not crashed:
+                await self._finish()
+
+    async def _finish(self) -> None:
+        """The unit off its carrier, whoever ordered told, the agent finished."""
+        agent: ProductAgent = self.agent
+        if agent.held_by and agent.running:   # off its carrier (not while the agent is being stopped)
+            with agent.correlated(step=RELEASE):
+                agent.history.append(await self.custody(RELEASE))
+        if agent.report_to:
+            orderer, conversation = agent.report_to
+            await self.send(i40.I40Message(i40.DONE if agent.complete else i40.FAILED, agent.address, orderer,
+                                           conversation, agent.record(), ROLE, protocol=ORDERING))
+        agent.finished.set()
 
     async def along(self, walk: Walk) -> None:
         """The bill of processes, round by round, until no step is ready (finished, or a step failed)."""
@@ -271,6 +284,7 @@ class Order(OneShot):
             round_ = await self.call(required, [r for r in named if r not in left_out] if named is not None else None,
                                      self.keys(required, planning))
             proposals = [(p, Offer.from_element(p.elements[0])) for p in round_.proposals if p.sender not in left_out]
+            await round_.reject(only=[p for p in round_.proposals if p.sender in left_out])   # not held for nothing
             if proposals or clock.monotonic() - started > agent.step_seconds:
                 break
             if not round_.busy:

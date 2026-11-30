@@ -23,6 +23,8 @@ TENTATIVE, CONFIRMED, STARTED, DONE, FAILED, EXPIRED, CANCELLED = (
     "tentative", "confirmed", "started", "done", "failed", "expired", "cancelled")
 LIVE = (TENTATIVE, CONFIRMED, STARTED)
 TTL = 10.0                       # seconds a tentative booking lives without a renewal (12.5: 5 s renewals)
+OVERDUE = 600.0                  # a confirmed booking not started this long after its end has expired
+KEPT = 3600.0                    # how long an ended booking stays listed
 
 
 @dataclass
@@ -58,9 +60,14 @@ class BookingList:
         self.ttl, self.bookings = ttl, {}
 
     def expire(self, now: float) -> list[Booking]:
-        gone = [b for b in self.bookings.values() if b.state == TENTATIVE and b.expires < now]
+        """Tentative bookings not renewed, and confirmed ones never started, expire; ended ones are
+        forgotten after ``KEPT`` seconds."""
+        gone = [b for b in self.bookings.values()
+                if (b.state == TENTATIVE and b.expires < now) or (b.state == CONFIRMED and b.end + OVERDUE < now)]
         for booking in gone:
             booking.state = EXPIRED
+        for old in [k for k, b in self.bookings.items() if b.state not in LIVE and b.end + KEPT < now]:
+            del self.bookings[old]
         return gone
 
     def live(self, now: float) -> list[Booking]:
@@ -94,13 +101,16 @@ class BookingList:
         return self.bookings[booking_id]
 
     def renew(self, booking_id: str, now: float) -> Booking:
+        self.expire(now)
         booking = self._get(booking_id)
         if booking.state != TENTATIVE:
             raise ValueError(f"booking {booking_id} is {booking.state}, not tentative")
         booking.expires = now + self.ttl
         return booking
 
-    def confirm(self, booking_id: str) -> Booking:
+    def confirm(self, booking_id: str, now: float | None = None) -> Booking:
+        if now is not None:
+            self.expire(now)
         booking = self._get(booking_id)
         if booking.state not in (TENTATIVE, CONFIRMED):
             raise ValueError(f"booking {booking_id} is {booking.state}")

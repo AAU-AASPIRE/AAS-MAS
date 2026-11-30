@@ -84,6 +84,7 @@ class ZenohTransport(Transport):
         self._latest = None
         self._publishers: OrderedDict[tuple[str, str], object] = OrderedDict()
         self._advanced: dict[str, object] = {}
+        self._answering: set[asyncio.Task] = set()          # queries being answered: kept till done
 
     def config(self) -> zenoh.Config:
         conf = zenoh.Config()
@@ -121,6 +122,7 @@ class ZenohTransport(Transport):
             session, self.session = self.session, None
             self._publishers.clear()
             self._advanced.clear()
+            self._latest = None
             try:
                 await asyncio.to_thread(session.close)
             except zenoh.ZError:                     # a close that timed out: the session is gone anyway
@@ -155,8 +157,8 @@ class ZenohTransport(Transport):
         key = self.inbox_key(to)
         fresh = (key, priority) not in self._publishers
         publisher = self._publisher(key, priority, express=True)
-        if fresh:                                    # a new publisher learns who matches in a round trip
-            for _ in range(20):
+        if fresh:                                    # a new publisher learns who matches (through a router: two trips)
+            for _ in range(100):
                 if publisher.matching_status.matching:
                     break
                 await asyncio.sleep(0.01)
@@ -200,8 +202,11 @@ class ZenohTransport(Transport):
                 history=zext.HistoryConfig(detect_late_publishers=True),
                 recovery=zext.RecoveryConfig(heartbeat=True), subscriber_detection=True)
 
-            def missed(miss):
-                found.missed += int(getattr(miss, "nb", 1))
+            def count(n: int) -> None:
+                found.missed += n
+
+            def missed(miss):                        # on a Zenoh thread: counted on the loop
+                self._on_loop(count, int(getattr(miss, "nb", 1)))
             handles += [subscriber, subscriber.sample_miss_listener(missed)]
         else:
             handles.append(self.session.declare_subscriber(self._key(keyexpr), on))
@@ -238,7 +243,7 @@ class ZenohTransport(Transport):
             request = Request(self._relative(query.key_expr),
                               query.payload.to_bytes() if query.payload is not None else None,
                               decode_attachment(query.attachment.to_bytes() if query.attachment is not None else None))
-            self._on_loop(lambda: asyncio.ensure_future(self._answer(query, keyexpr, request, handler)))
+            self._on_loop(self._answering_task, query, keyexpr, request, handler)
 
         queryable = self.session.declare_queryable(self._key(keyexpr), on)
         token = self.session.liveliness().declare_token(self._key(f"served/{keyexpr}")) if concrete(keyexpr) else None
@@ -248,6 +253,11 @@ class ZenohTransport(Transport):
                 token.undeclare()
             queryable.undeclare()
         return Handle(close)
+
+    def _answering_task(self, query, served: str, request: Request, handler: Handler) -> None:
+        task = asyncio.ensure_future(self._answer(query, served, request, handler))
+        self._answering.add(task)
+        task.add_done_callback(self._answering.discard)
 
     async def _answer(self, query, served: str, request: Request, handler: Handler) -> None:
         try:

@@ -85,6 +85,8 @@ class Subscription:
     """Samples as they come: ``await get(timeout)``, or ``async for``. ``missed`` counts samples a
     history-keeping publisher sent that never came (where the transport can tell)."""
 
+    _END = object()
+
     def __init__(self, close: Callable[[], Awaitable[None]] | None = None):
         self._queue: asyncio.Queue[Sample] = asyncio.Queue()
         self._close = close
@@ -106,25 +108,34 @@ class Subscription:
 
     async def get(self, timeout: float | None = None) -> Sample | None:
         try:
-            return self._queue.get_nowait()
+            found = self._queue.get_nowait()
         except asyncio.QueueEmpty:
-            pass
-        if timeout is not None and timeout <= 0:
+            if timeout is not None and timeout <= 0:
+                return None
+            try:
+                found = await asyncio.wait_for(self._queue.get(), timeout)
+            except asyncio.TimeoutError:
+                return None
+        if found is self._END:
+            self._queue.put_nowait(found)                # closed: stays so
             return None
-        try:
-            return await asyncio.wait_for(self._queue.get(), timeout)
-        except asyncio.TimeoutError:
-            return None
+        return found
 
     def __aiter__(self) -> AsyncIterator[Sample]:
         return self
 
     async def __anext__(self) -> Sample:
-        return await self._queue.get()
+        found = await self._queue.get()
+        if found is self._END:
+            self._queue.put_nowait(found)
+            raise StopAsyncIteration
+        return found
 
     async def close(self) -> None:
+        """Ends it: whoever iterates over it stops."""
         if not self.closed:
             self.closed = True
+            self._queue.put_nowait(self._END)
             if self._close is not None:
                 await self._close()
 

@@ -156,7 +156,9 @@ class Manager:
             self._events.disconnect()
         if self._web is not None:
             await self._web.cleanup()
-        for name in list(self.supervisor.children):
+        for name, child in list(self.supervisor.children.items()):
+            if child.agent is not None and getattr(child.agent, "last", False):
+                continue                                  # the recorder: the runtime stops it, after the flush
             await self.supervisor.end(name, "the manager stopped")
         self.agents.clear()
 
@@ -205,8 +207,8 @@ class Manager:
                     continue
                 self.agents[shell["id"]] = agent
                 changed.append(f"started {agent.address}")
-            elif not agent.busy:
-                agent.module, agent.executor = env, self.executor_for(env)
+            elif not agent.busy and not agent.reserved():   # not while a proposal waits on the old AAS
+                await agent.update_module(env)
                 changed.append(f"updated {agent.address}")
         for gone in set(self.agents) - present:
             agent = self.agents.pop(gone)

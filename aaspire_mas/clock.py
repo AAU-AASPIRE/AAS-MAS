@@ -116,6 +116,11 @@ class VirtualTimeLoop(asyncio.SelectorEventLoop):
     def _answered(self, _future) -> None:
         self.in_threads -= 1
 
+    async def shutdown_default_executor(self, *args, **kwargs) -> None:
+        # Python 3.12+ waits for the executor's threads with a timeout on this loop's (simulated) time,
+        # which would pass at once: wait for them without one.
+        await super().shutdown_default_executor()
+
 
 def current() -> Clock:
     """The running loop's clock: simulated on a ``VirtualTimeLoop``, else the wall's."""

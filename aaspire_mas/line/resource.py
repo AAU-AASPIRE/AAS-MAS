@@ -277,8 +277,12 @@ class ResourceAgent(Agent):
                 if self.components is None:
                     from modsync.sources import load
                     _, self.components = await asyncio.to_thread(load, self.server, self.name)
-                self._plans[key] = await asyncio.to_thread(self.planner, self.module, self.components, required)
-                self.note(f"planned {self._plans[key][1]}")
+                module = self.module
+                found = await asyncio.to_thread(self.planner, module, self.components, required)
+                if self.module is not module:            # reconfigured meanwhile: planned on the old AAS
+                    return
+                self._plans[key] = found
+                self.note(f"planned {found[1]}")
             except Exception as e:                       # noqa: BLE001 (NoPlan and the planner's errors: why)
                 self._plans[key] = f"{type(e).__name__}: {e}"
             finally:
@@ -340,10 +344,10 @@ class ResourceAgent(Agent):
         if proposed is None:                                 # accepted after the proposal lapsed
             raise Failed(f"{self.name}'s proposal had lapsed")
         unit, step = accept.context.get("unit", accept.sender), accept.context.get("step", "")
-        self.busy = True
-        await self.publish_state()
         done: list[str] = []
         try:
+            self.busy = True
+            await self.publish_state()
             if proposed.skill:
                 if not proposed.built:
                     done = await self._reconfigure(proposed, planned, unit, step)
@@ -386,14 +390,32 @@ class ResourceAgent(Agent):
         self.decide(f"reconfigure for {proposed.skill}", proposed.skill,
                     alternatives=["reconfigure now", "refuse"], criteria="a proposal that needs it was accepted (binding)",
                     planned=planned is not None, unit=str(unit), step=step)
+        before = self.module
         if planned is not None:
             self.module = planned                            # the planned skill described in the AAS
-        done = await self.reconfigure(proposed.skill)
+        try:
+            done = await self.reconfigure(proposed.skill)
+        except Exception:
+            self.module = before                             # not created: the AAS as it was
+            raise
         self.note(f"reconfigured for {proposed.skill}: {'; '.join(done)}")
-        self._plans.clear()                                  # what it offers changed
-        self.keys = capability_keys(self.module, self.address)
+        await self.update_module(self.module)
         await self.events.publish(RECONFIGURED, skill=proposed.skill, planned=planned is not None)
         return done
+
+    async def update_module(self, module: dict) -> None:
+        """Its module's AAS changed (reconfigured here, or changed on the server): plans made on the old
+        one forgotten, new capability keys served, the interface told."""
+        if module is not self.module:
+            self.module = module
+            self.executor = self.executor_for(module)
+        self._plans.clear()
+        self.keys = capability_keys(self.module, self.address)
+        if self.running:
+            for key in self.keys:
+                if key not in self._serves:
+                    await serve_calls(self, key)
+            await self._announce("ready")
 
     async def reconfigure(self, skill: str) -> list[str]:
         """Create on the module what its AAS describes and its program lacks (``skill`` among it), and
@@ -431,7 +453,7 @@ class ResourceAgent(Agent):
             elif message.type == RENEW:
                 booked, conflicts = self.bookings.renew(str(values["BookingId"]), now), []
             elif message.type == CONFIRM:
-                booked, conflicts = self.bookings.confirm(str(values["BookingId"])), []
+                booked, conflicts = self.bookings.confirm(str(values["BookingId"]), now), []
             else:
                 booked, conflicts = self.bookings.cancel(str(values["BookingId"])), []
         except (KeyError, ValueError, TypeError) as e:

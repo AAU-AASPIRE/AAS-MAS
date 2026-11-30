@@ -241,3 +241,23 @@ def test_who_is_alive_and_timestamps_that_only_go_forward(ends):
 
     names, stamps = scenario(ends, body)
     assert names == ["product-1", "product-2"] and len(set(stamps)) == 3 and stamps == sorted(stamps)
+
+
+def test_a_closed_subscription_ends_whoever_iterates_over_it(ends):
+    async def body(a, b):
+        subscription = await b.subscribe("events/**")
+        got = []
+
+        async def read():
+            async for sample in subscription:
+                got.append(sample.payload)
+        reader = asyncio.ensure_future(read())
+        await asyncio.sleep(SETTLE)
+        await a.publish("events/x/y", b"1")
+        await asyncio.sleep(SETTLE)
+        await subscription.close()
+        await asyncio.wait_for(reader, 5)
+        return got, await subscription.get(0.1)
+
+    got, after = scenario(ends, body)
+    assert got == [b"1"] and after is None

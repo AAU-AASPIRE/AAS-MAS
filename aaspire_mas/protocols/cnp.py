@@ -112,13 +112,23 @@ class Initiator:
 
             answered: set[str] = set(to)                 # asked by name: its answer comes there
 
+            refused: dict[str, I40Message] = {}
+
             async def keyed(key: str):
                 call = I40Message(type_, agent.address, key, found.id, list(elements), self.role, self.provider,
                                   reply_by=conversation.reply_by, protocol=self.protocol)
                 async for answer in agent.ask(key, call, max(0.0, deadline - agent.clock.now())):
-                    if answer.sender not in answered:
-                        answered.add(answer.sender)
-                        take(answer)
+                    if answer.sender in answered and not (answer.type == b.PROPOSAL and answer.sender in refused):
+                        continue                           # answered already (a proposal wins over a refusal)
+                    if answer.sender in refused:
+                        old = refused.pop(answer.sender)
+                        for answers in (found.refusals, found.not_understood):
+                            if old in answers:
+                                answers.remove(old)
+                    answered.add(answer.sender)
+                    if answer.type != b.PROPOSAL:
+                        refused[answer.sender] = answer
+                    take(answer)
                 return "completed" if agent.clock.now() < deadline else "deadline"
 
             ends = await asyncio.gather(named(), *(keyed(k) for k in keys))
@@ -171,8 +181,17 @@ class Awards(OnMessage):
 
 
 async def serve_calls(agent: Agent, key: str) -> None:
-    """Answer the calls (and other requests: ``agent.answer``) that come as queries under ``key``."""
+    """Answer the calls (and other requests: ``agent.answer``) that come as queries under ``key``. A
+    request that reaches the agent under several of its keys (one query meeting them all) is answered
+    once."""
+    seen = agent.__dict__.setdefault("_requests_answered", {})
+
     async def answer(message: I40Message) -> I40Message | None:
+        if message.message_id in seen:
+            return None
+        seen[message.message_id] = True
+        while len(seen) > 1000:
+            seen.pop(next(iter(seen)))
         if message.type == b.CALL:
             return await agent.propose(message)
         return await agent.answer(message)

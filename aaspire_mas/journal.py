@@ -20,7 +20,7 @@ MongoDB by the recorder (12.9, decided 30 Nov).
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import json
 from typing import Any
@@ -42,6 +42,7 @@ class JournalTracer(Tracer):
         self.resend, self.flush, self.also, self.limit = resend, flush, also, limit
         self.dropped = 0                                     # entries given up: the outbox was full (no recorder)
         self.outbox: dict[tuple[str, str], OrderedDict[int, dict]] = {}     # by (agent, run): seq -> entry
+        self._recorded: deque[tuple[tuple[str, str], int]] = deque()       # (run, seq) in the order recorded
         self.sent: dict[tuple[str, str, int], float] = {}                   # when each was published last
         self._queue: asyncio.Queue | None = None
         self._tasks: list[asyncio.Task] = []
@@ -54,11 +55,12 @@ class JournalTracer(Tracer):
     def record(self, entry: dict) -> None:
         if self.also is not None:
             self.also.record(entry)
-        self.outbox.setdefault((entry["agent"], entry["run"]), OrderedDict())[entry["seq"]] = entry
-        if self.pending > self.limit:                        # nobody records: the oldest go, counted
-            oldest = min(self.outbox, key=lambda run: next(iter(self.outbox[run]), float("inf")))
-            if self.outbox[oldest]:
-                self.outbox[oldest].popitem(last=False)
+        run = (entry["agent"], entry["run"])
+        self.outbox.setdefault(run, OrderedDict())[entry["seq"]] = entry
+        self._recorded.append((run, entry["seq"]))
+        while self.pending > self.limit and self._recorded:  # nobody records: the oldest go, counted (the
+            old_run, old_seq = self._recorded.popleft()      # recorder records the gap after a while)
+            if self.outbox.get(old_run, {}).pop(old_seq, None) is not None:
                 self.dropped += 1
         if self._queue is not None:
             self._queue.put_nowait(entry)
@@ -126,11 +128,13 @@ class Stored:
 
 class JournalStore:
     """Keeps entries once, checks each run's chain, holds entries after a gap (see the module's
-    description). Subclasses keep the entries."""
+    description); ``skip_gaps`` passes a gap that stayed open (the entries are lost: an outbox that
+    overflowed, a process that died), recording it. Subclasses keep the entries."""
 
     def __init__(self):
         self._last: dict[tuple[str, str], tuple[int, str]] = {}      # (agent, run) -> (seq, hash) held
         self._waiting: dict[tuple[str, str], dict[int, dict]] = {}   # after a gap, by seq
+        self._gap_since: dict[tuple[str, str], float] = {}           # when a run's gap was first seen
 
     async def add(self, entry: dict) -> Stored:
         run = (entry["agent"], entry["run"])
@@ -142,12 +146,38 @@ class JournalStore:
         if entry["seq"] > seq + 1:
             self._waiting.setdefault(run, {})[entry["seq"]] = entry
             return Stored("held", seq)
+        return await self._keep_and_drain(run, entry)
+
+    async def _keep_and_drain(self, run: tuple[str, str], entry: dict) -> Stored:
         status = await self._keep(run, entry)
         waiting = self._waiting.get(run, {})
         while self._last[run][0] + 1 in waiting:                     # the gap filled: what waited follows
             following = await self._keep(run, waiting.pop(self._last[run][0] + 1))
             status = "broken" if "broken" in (status, following) else status
+        if not waiting:
+            self._waiting.pop(run, None)
+            self._gap_since.pop(run, None)
         return Stored(status, self._last[run][0])
+
+    async def skip_gaps(self, now: float, after: float) -> list[tuple[str, str, int]]:
+        """Pass every gap open for ``after`` seconds: the missing entries recorded as lost, the chain
+        taken up again from the entry after them. What was acknowledged since, per run."""
+        acked = []
+        for run, waiting in list(self._waiting.items()):
+            if not waiting:
+                continue
+            since = self._gap_since.setdefault(run, now)
+            if now - since < after:
+                continue
+            first = min(waiting)
+            seq, _ = self._last[run]
+            await self._integrity({"agent": run[0], "run": run[1], "seq": first,
+                                   "problems": [f"entries {seq + 1} to {first - 1} never came: lost"]})
+            self._last[run] = (first - 1, waiting[first].get("prev", ""))
+            self._gap_since.pop(run, None)
+            stored = await self._keep_and_drain(run, waiting.pop(first))
+            acked.append((run[0], run[1], stored.acked))
+        return acked
 
     async def _keep(self, run: tuple[str, str], entry: dict) -> str:
         seq, last = self._last[run]
@@ -271,9 +301,9 @@ class Recorder(Agent):
     last = True
     kind = "recorder"
 
-    def __init__(self, store: JournalStore, address: str = "recorder", runtime=None):
+    def __init__(self, store: JournalStore, address: str = "recorder", gap_seconds: float = 30.0, runtime=None):
         super().__init__(address, runtime)
-        self.store = store
+        self.store, self.gap_seconds = store, gap_seconds
         self.counts: dict[str, int] = {}
 
     async def prepare(self) -> None:
@@ -282,26 +312,42 @@ class Recorder(Agent):
         try:
             await self.store.open()
         except Exception as e:                           # noqa: BLE001 (the store's own errors: not ready)
+            await self.store.close()                     # its client given up, not left behind
             raise NotReady(f"the journal's store: {type(e).__name__}: {e}") from e
 
     async def setup(self) -> None:
         self._entries = await self.subscribe(f"{TRACE_KEY}/*")
         self.spawn(self._record(), "record")
+        self.spawn(self._gaps(), "gaps")
+
+    async def _ack(self, agent: str, run: str, seq: int) -> None:
+        await self.runtime.transport.publish(f"{ACK_KEY}/{agent}", json.dumps(
+            {"agent": agent, "run": run, "seq": seq}).encode(), priority=TRACE)
+
+    async def _gaps(self) -> None:
+        """Every ``gap_seconds``: gaps open that long are passed (the entries are lost), and acknowledged."""
+        while True:
+            await self.clock.sleep(self.gap_seconds / 2)
+            for agent, run, seq in await self.store.skip_gaps(self.clock.monotonic(), self.gap_seconds):
+                await self._ack(agent, run, seq)
 
     async def _record(self) -> None:
-        transport = self.runtime.transport
         async for sample in self._entries:
             try:
                 entry: dict[str, Any] = json.loads(sample.payload)
-                stored = await self.store.add(entry)
+                entry["agent"], entry["run"], entry["seq"]
             except (ValueError, KeyError, TypeError) as e:
                 self.trace("error", where="record", error=f"not a journal entry: {e}")
                 continue
+            try:
+                stored = await self.store.add(entry)
+            except Exception as e:                       # noqa: BLE001 (the store failed: restarted, entries resent)
+                self._crash(f"the journal's store: {type(e).__name__}: {e}")
+                return
             self.counts[stored.status] = self.counts.get(stored.status, 0) + 1
             if stored.status == "broken":
                 self.trace("error", where="record", error=f"{entry['agent']}'s chain is broken at {entry['seq']}")
-            await transport.publish(f"{ACK_KEY}/{entry['agent']}", json.dumps(
-                {"agent": entry["agent"], "run": entry["run"], "seq": stored.acked}).encode(), priority=TRACE)
+            await self._ack(entry["agent"], entry["run"], stored.acked)
 
     async def stop(self) -> None:
         await super().stop()                             # its subscription closed with the agent

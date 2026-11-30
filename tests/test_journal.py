@@ -118,3 +118,37 @@ def test_the_journal_in_mongodb():
     finally:
         from pymongo import MongoClient
         MongoClient("mongodb://localhost:27017").drop_database(database)
+
+
+def test_the_recorder_as_the_supervisors_child_still_gets_every_agents_last_entries():
+    """The recorder stops last: the supervisor and the runtime leave it until the outbox is flushed."""
+    from aaspire_mas.supervisor import Child, Supervisor
+    store = MemoryJournal()
+
+    async def main():
+        async with Runtime(tracer=JournalTracer(resend=2.0)):
+            supervisor = Supervisor()
+            await supervisor.start()
+            await supervisor.supervise(Child("recorder", lambda previous: Recorder(store)))
+            await supervisor.supervise(Child("echo", lambda previous: Echo("echo")))
+            await asyncio.sleep(1)
+    run(main(), SimClock())
+    stopped = {e["agent"] for e in asyncio.run(store.entries(kind="lifecycle", event="stopped"))}
+    assert {"echo", "supervisor"} <= stopped
+
+
+def test_an_outbox_that_overflowed_leaves_a_gap_the_recorder_passes_and_records():
+    async def main():
+        store = MemoryJournal()
+        chain = Chain("run-1")
+        entries = [chain.link({"agent": "a", "kind": "lifecycle", "hlc": str(i)}) for i in range(6)]
+        await store.add(entries[0])
+        for entry in entries[3:]:                                          # 2 and 3 dropped by the outbox
+            await store.add(entry)
+        early = await store.skip_gaps(now=10.0, after=30.0)               # first seen at 10: not yet
+        later = await store.skip_gaps(now=45.0, after=30.0)
+        return early, later, await store.entries(agent="a"), await store.breaks()
+    early, later, kept, breaks = asyncio.run(main())
+    assert early == [] and later == [("a", "run-1", 6)]
+    assert [e["seq"] for e in kept] == [1, 4, 5, 6]
+    assert breaks == [{"agent": "a", "run": "run-1", "seq": 4, "problems": ["entries 2 to 3 never came: lost"]}]

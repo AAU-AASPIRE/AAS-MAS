@@ -41,8 +41,10 @@ class Chain:
         self.seq, self.last = 0, GENESIS
 
     def link(self, entry: dict) -> dict:
+        """The entry as it travels (a JSON copy: nothing of live objects, keys as JSON has them),
+        numbered and chained."""
         self.seq += 1
-        entry = {**entry, "run": self.run, "seq": self.seq, "prev": self.last}
+        entry = json.loads(canonical({**entry, "run": self.run, "seq": self.seq, "prev": self.last}))
         entry["hash"] = self.last = digest(entry)
         return entry
 
