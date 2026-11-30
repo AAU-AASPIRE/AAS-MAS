@@ -175,7 +175,7 @@ class Refusal(list):
 
 
 _READINGS: dict[int, tuple[dict, execution.Reading]] = {}       # a module's AAS (by identity) and what the execution model says in it
-OPERATORS = {"equal": "=", "notEqual": "!=", "less": "<", "lessOrEqual": "<=", "greater": ">", "greaterOrEqual": ">=",
+OPERATORS = {"eq": "=", "neq": "!=", "lt": "<", "leq": "<=", "gt": ">", "geq": ">=",
              "assign": "=", "increase": "+=", "measured": "measured", "unchanged": "unchanged"}
 
 
