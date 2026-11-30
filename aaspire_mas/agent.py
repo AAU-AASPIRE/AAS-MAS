@@ -1,0 +1,430 @@
+"""Agents, their behaviours and their conversations (mas-framework.md, 3.1).
+
+An ``Agent`` has a name (one chunk of a key: its inbox is ``agent/<name>/inbox``), a lifecycle
+(``start``: its inbox, its liveliness token, ``setup``, its behaviours; ``stop``), behaviours, and
+conversations. A message that comes in goes to the conversation it belongs to if the agent has it
+open, else to every behaviour whose filter it matches, else to ``unhandled``.
+
+Behaviours are asyncio tasks: ``OneShot`` (``run`` once), ``Cyclic`` (``run`` until killed),
+``Periodic`` (``run`` every ``period`` seconds on the agent's clock) and ``OnMessage`` (``handle`` each
+message its filter lets through, one after the other). A filter is a ``Match`` on the frame
+(``Match(type=CALL)``, ``Match(protocol=P, type=(A, B))``, combined with ``|`` and ``&``) or any
+function of the message.
+
+A ``Conversation`` is one exchange: its id, its messages in order, a deadline, the agents it still
+awaits an answer from; ``answers()`` gives each answer until every awaited agent has answered or the
+deadline has passed. ``with agent.conversation(deadline=...) as c:`` opens it and closes it after.
+
+Everything an agent sends, receives and decides is traced (``aaspire_mas.trace``) with its correlation
+ids: ``agent.context`` (batch, unit) and ``with agent.correlated(step=...)`` say what it is about, a
+message received or a decision taken (``decide``) is the causation of what follows in the same task.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
+import logging
+from typing import Any, AsyncIterator, Callable, Iterable
+
+from . import clock as clocks
+from . import runtime as runtimes
+from .message import I40Message, new_id
+from .trace import Chain
+from .transport import check_name
+
+log = logging.getLogger("aaspire_mas")
+
+_cause: ContextVar[str | None] = ContextVar("aaspire_mas_cause", default=None)
+_correlation: ContextVar[dict | None] = ContextVar("aaspire_mas_correlation", default=None)
+
+Filter = Callable[[I40Message], bool]
+
+
+async def _get(queue: asyncio.Queue, timeout: float | None):
+    """The next item, waiting up to ``timeout`` (none: for ever); None if none came."""
+    try:
+        return queue.get_nowait()
+    except asyncio.QueueEmpty:
+        pass
+    if timeout is not None and timeout <= 0:
+        return None
+    try:
+        return await asyncio.wait_for(queue.get(), timeout)
+    except asyncio.TimeoutError:
+        return None
+
+
+class Match:
+    """A filter on a message's frame: each field one value or a tuple of values it may have."""
+
+    FIELDS = ("type", "protocol", "conversation", "sender", "receiver")
+
+    def __init__(self, predicate: Filter | None = None, **fields):
+        unknown = set(fields) - set(self.FIELDS)
+        if unknown:
+            raise ValueError(f"Match on {', '.join(self.FIELDS)}, not {', '.join(sorted(unknown))}")
+        self._fields = {k: tuple(v) if isinstance(v, (tuple, list, set, frozenset)) else (v,) for k, v in fields.items()}
+        self._predicate = predicate
+
+    def __call__(self, message: I40Message) -> bool:
+        if self._predicate is not None:
+            return self._predicate(message)
+        return all(getattr(message, k) in values for k, values in self._fields.items())
+
+    def __or__(self, other: Filter) -> "Match":
+        return Match(lambda m: self(m) or other(m))
+
+    def __and__(self, other: Filter) -> "Match":
+        return Match(lambda m: self(m) and other(m))
+
+
+class Behaviour:
+    """What an agent does, as a task of its own. ``matches`` (on the class) or ``filter`` (given)
+    says which messages come to its mailbox; none: every message no conversation takes."""
+
+    matches: Filter | None = None
+
+    def __init__(self, filter: Filter | None = None):
+        self.filter = filter if filter is not None else type(self).matches
+        self.agent: Agent | None = None
+        self.mailbox: asyncio.Queue[I40Message] = asyncio.Queue()
+        self.error: BaseException | None = None
+        self._task: asyncio.Task | None = None
+        self._killed = False
+
+    async def on_start(self) -> None:
+        pass
+
+    async def on_end(self) -> None:
+        pass
+
+    async def run(self) -> None:                       # pragma: no cover (an interface)
+        raise NotImplementedError
+
+    async def _main(self) -> None:                     # pragma: no cover (an interface)
+        raise NotImplementedError
+
+    async def send(self, message: I40Message) -> None:
+        await self.agent.send(message)
+
+    async def receive(self, timeout: float | None = None) -> I40Message | None:
+        """The next message in this behaviour's mailbox within ``timeout`` seconds, else None."""
+        message = await _get(self.mailbox, timeout)
+        if message is not None:
+            _cause.set(message.message_id)
+        return message
+
+    def kill(self) -> None:
+        self._killed = True
+        if self._task is not None and self._task is not asyncio.current_task():
+            self._task.cancel()
+
+    @property
+    def killed(self) -> bool:
+        return self._killed
+
+    def done(self) -> bool:
+        return self._task is not None and self._task.done()
+
+    async def join(self, timeout: float | None = None) -> None:
+        """Until the behaviour has ended."""
+        await asyncio.wait_for(asyncio.shield(self._task), timeout)
+
+    def _start(self) -> None:
+        self._task = self.agent.spawn(self._life(), type(self).__name__)
+
+    async def _life(self) -> None:
+        try:
+            await self.on_start()
+            await self._main()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                       # noqa: BLE001 (traced, the agent goes on)
+            self.error = e
+            self.agent._failed(type(self).__name__, e)
+        finally:
+            try:
+                await self.on_end()
+            except Exception as e:                   # noqa: BLE001
+                self.agent._failed(type(self).__name__, e)
+
+
+class OneShot(Behaviour):
+    async def _main(self) -> None:
+        await self.run()
+
+
+class Cyclic(Behaviour):
+    async def _main(self) -> None:
+        while not self._killed:
+            await self.run()
+
+
+class Periodic(Behaviour):
+    """``run`` every ``period`` seconds of the agent's clock, from its start (no drift)."""
+
+    def __init__(self, period: float, filter: Filter | None = None):
+        super().__init__(filter)
+        self.period = period
+
+    async def _main(self) -> None:
+        clock = self.agent.clock
+        due = clock.monotonic()
+        while not self._killed:
+            await self.run()
+            due += self.period
+            await clock.sleep(due - clock.monotonic())
+
+
+class OnMessage(Behaviour):
+    """``handle`` each message that comes to it, one after the other. A message whose handling fails
+    is traced, and the next one handled."""
+
+    async def handle(self, message: I40Message) -> None:     # pragma: no cover (an interface)
+        raise NotImplementedError
+
+    async def _main(self) -> None:
+        while not self._killed:
+            message = await self.mailbox.get()
+            _cause.set(message.message_id)
+            try:
+                await self.handle(message)
+            except Exception as e:                   # noqa: BLE001 (traced, the next message handled)
+                self.agent._failed(type(self).__name__, e, message)
+
+
+class Conversation:
+    """One exchange (see the module's description)."""
+
+    def __init__(self, agent: "Agent", id: str | None = None, deadline: float | None = None,
+                 expect: Iterable[str] = ()):
+        self.agent, self.id, self.deadline = agent, id or new_id(), deadline
+        self.messages: list[I40Message] = []          # sent and received, in order
+        self.awaiting: set[str] = set(expect)         # the agents whose answer is still awaited
+        self.ended: str | None = None                 # completed, deadline, closed
+        self.correlation = dict(_correlation.get() or {})   # what it is about (a step): its messages' trace too
+        self._queue: asyncio.Queue[I40Message] = asyncio.Queue()
+
+    @property
+    def reply_by(self) -> int | None:
+        """The deadline as a frame's replyBy (ms since the epoch)."""
+        return None if self.deadline is None else int(self.deadline * 1000)
+
+    def expect(self, *agents: str) -> None:
+        self.awaiting.update(agents)
+
+    async def send(self, message: I40Message) -> None:
+        message.conversation = self.id
+        self.messages.append(message)
+        await self.agent.send(message)
+
+    def _deliver(self, message: I40Message) -> None:
+        self.messages.append(message)
+        self.awaiting.discard(message.sender)
+        self._queue.put_nowait(message)
+
+    async def receive(self, timeout: float | None = None, types: Iterable[str] | None = None) -> I40Message | None:
+        """The next message (of one of ``types``; others are passed over) within ``timeout`` seconds,
+        or by the deadline; None if none came."""
+        clock = self.agent.clock
+        limit = clock.left(self.deadline) if timeout is None else timeout
+        end = None if limit is None else clock.monotonic() + limit
+        wanted = None if types is None else set(types)
+        while True:
+            message = await _get(self._queue, None if end is None else end - clock.monotonic())
+            if message is None:
+                return None
+            if wanted is None or message.type in wanted:
+                _cause.set(message.message_id)
+                return message
+
+    async def answers(self, types: Iterable[str] | None = None) -> AsyncIterator[I40Message]:
+        """Each answer until every awaited agent has answered or the deadline has passed."""
+        while self.awaiting or not self._queue.empty():
+            message = await self.receive(types=types)
+            if message is None:
+                self.ended = "deadline"
+                return
+            yield message
+        self.ended = "completed"
+
+    def close(self, reason: str = "closed") -> None:
+        if self.agent.conversations.pop(self.id, None) is not None:
+            self.ended = self.ended or reason
+            self.agent.trace("conversation", conversation=self.id, event="ended", reason=self.ended,
+                             messages=len(self.messages), awaiting=sorted(self.awaiting))
+
+    def __enter__(self) -> "Conversation":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class Agent:
+    """An agent (see the module's description). ``setup`` adds its behaviours."""
+
+    version = "0.1"
+
+    def __init__(self, address: str, runtime: runtimes.Runtime | None = None):
+        self.address = check_name(address)
+        self._runtime = runtime
+        self.behaviours: list[Behaviour] = []
+        self.conversations: dict[str, Conversation] = {}
+        self.context: dict[str, Any] = {}             # what its trace is about: batch, unit, ...
+        self.running = False
+        self._tasks: set[asyncio.Task] = set()
+        self._inbox = self._token = None
+        self._chain = Chain()
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.address}>"
+
+    @property
+    def runtime(self) -> runtimes.Runtime:
+        if self._runtime is None:
+            self._runtime = runtimes.current()
+        return self._runtime
+
+    @property
+    def clock(self) -> clocks.Clock:
+        try:
+            return self.runtime.clock
+        except LookupError:                           # made outside a runtime
+            return clocks.current()
+
+    async def setup(self) -> None:
+        """Add the behaviours (``add_behaviour``)."""
+
+    async def start(self) -> None:
+        runtime = self.runtime
+        if self.address in runtime.agents:
+            raise ValueError(f"an agent {self.address} runs already")
+        runtime.agents[self.address] = self
+        self._inbox = await runtime.transport.inbox(self.address)
+        self._token = await runtime.transport.declare_alive(self.address)
+        self.running = True
+        self.trace("lifecycle", event="started")
+        await self.setup()
+        self.spawn(self._read(), "inbox")
+        for behaviour in self.behaviours:
+            if behaviour._task is None:
+                behaviour._start()
+
+    async def stop(self) -> None:
+        if not self.running:
+            return
+        self.running = False
+        me = asyncio.current_task()
+        tasks = [t for t in self._tasks if t is not me]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for conversation in list(self.conversations.values()):
+            conversation.close("stopped")
+        await self._inbox.close()
+        await self._token.close()
+        self.trace("lifecycle", event="stopped")
+        self.runtime.agents.pop(self.address, None)
+
+    def add_behaviour(self, behaviour: Behaviour, filter: Filter | None = None) -> Behaviour:
+        if filter is not None:
+            behaviour.filter = filter
+        behaviour.agent = self
+        self.behaviours.append(behaviour)
+        if self.running:
+            behaviour._start()
+        return behaviour
+
+    def spawn(self, coroutine, name: str | None = None) -> asyncio.Task:
+        """A task of this agent's, cancelled when it stops; its failure is traced."""
+        task = asyncio.get_running_loop().create_task(coroutine, name=f"{self.address}:{name or 'task'}")
+        self._tasks.add(task)
+        task.add_done_callback(self._ended)
+        return task
+
+    def _ended(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            self._failed(task.get_name(), task.exception())
+
+    def _failed(self, where: str, error: BaseException, message: I40Message | None = None) -> None:
+        log.error("%s: %s failed: %r", self.address, where, error, exc_info=error)
+        self.trace("error", message, where=where, error=f"{type(error).__name__}: {error}")
+
+    def conversation(self, id: str | None = None, deadline: float | None = None,
+                     expect: Iterable[str] = ()) -> Conversation:
+        """Open a conversation: the messages of its id come to it until it is closed."""
+        found = Conversation(self, id, deadline, expect)
+        self.conversations[found.id] = found
+        return found
+
+    async def send(self, message: I40Message) -> None:
+        if not message.sender:
+            message.sender = self.address
+        payload = message.to_bytes()
+        self.trace("sent", message)
+        await self.runtime.transport.send(message.receiver, payload)
+
+    async def _read(self) -> None:
+        async for sample in self._inbox:
+            try:
+                message = I40Message.from_json(sample.payload)
+            except (ValueError, KeyError, TypeError, IndexError) as e:
+                self.trace("error", where="inbox", error=f"not an I4.0 message: {e}")
+                continue
+            self._dispatch(message)
+
+    def _dispatch(self, message: I40Message) -> None:
+        conversation = self.conversations.get(message.conversation)
+        if conversation is not None:
+            self.trace("received", message, **conversation.correlation)
+            conversation._deliver(message)
+            return
+        self.trace("received", message)
+        taken = False
+        for behaviour in self.behaviours:
+            if behaviour.filter is None or behaviour.filter(message):
+                behaviour.mailbox.put_nowait(message)
+                taken = True
+        if not taken:
+            self.unhandled(message)
+
+    def unhandled(self, message: I40Message) -> None:
+        """A message no conversation and no behaviour takes."""
+        self.trace("lifecycle", message, event="unhandled")
+
+    def decide(self, what: str, chosen: Any, alternatives: Iterable[Any] = (), criteria: str | None = None,
+               inputs: Iterable[str] = (), **fields) -> str:
+        """Record a decision (what, the choice, the alternatives it was chosen from, by which criteria,
+        on which inputs: message ids); it is the causation of what this task does next. Its id."""
+        decision = new_id()
+        self.trace("decision", decision=decision, what=what, chosen=chosen, alternatives=list(alternatives),
+                   criteria=criteria, inputs=list(inputs), **fields)
+        _cause.set(decision)
+        return decision
+
+    @contextmanager
+    def correlated(self, **fields):
+        """What the trace of this task is about meanwhile (a step, ...), beside ``context``."""
+        token = _correlation.set({**(_correlation.get() or {}), **fields})
+        try:
+            yield
+        finally:
+            _correlation.reset(token)
+
+    def trace(self, kind: str, message: I40Message | None = None, **fields) -> None:
+        try:
+            runtime = self.runtime
+        except LookupError:
+            return
+        entry = {"time": self.clock.now(), "agent": self.address, "version": self.version, "kind": kind,
+                 **self.context, **(_correlation.get() or {})}
+        if kind in ("sent", "decision", "error", "lifecycle", "conversation"):
+            entry["causation"] = _cause.get()
+        if message is not None:
+            entry.update(conversation=message.conversation, message_id=message.message_id,
+                         in_reply_to=message.reply_to, message=message.to_dict())
+        entry.update(fields)
+        runtime.tracer.record(self._chain.link(entry))

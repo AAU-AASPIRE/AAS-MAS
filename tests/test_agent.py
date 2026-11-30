@@ -1,0 +1,203 @@
+"""Agents on the runtime, in-process and in simulated time: behaviours and their filters,
+conversations that end by completion or deadline, liveliness, and the trace with its correlation ids,
+causation chains and hash chains."""
+import asyncio
+
+import pytest
+
+from aaspire_mas.agent import Agent, Match, OnMessage, OneShot, Periodic
+from aaspire_mas.clock import SimClock, run
+from aaspire_mas.message import I40Message, new_id
+from aaspire_mas.runtime import Runtime
+from aaspire_mas.trace import MemoryTracer, verify
+
+ASK, ANSWER, IGNORED = "ask", "answer", "other"
+
+
+class Answerer(Agent):
+    """Answers every ``ask`` after ``delay`` seconds (none: never), and counts the others."""
+
+    def __init__(self, address, delay=0.0):
+        super().__init__(address)
+        self.delay, self.others = delay, []
+
+    async def setup(self):
+        agent = self
+
+        class Answer(OnMessage):
+            matches = Match(type=ASK)
+
+            async def handle(self, message):
+                if agent.delay is None:
+                    return
+                await agent.clock.sleep(agent.delay)
+                await self.send(message.answer(ANSWER, [{"idShort": "From", "value": agent.address}]))
+
+        class Others(OnMessage):
+            matches = Match(type=IGNORED)
+
+            async def handle(self, message):
+                agent.others.append(message.type)
+
+        self.add_behaviour(Answer())
+        self.add_behaviour(Others())
+
+
+class Asker(Agent):
+    def __init__(self, address, to, seconds):
+        super().__init__(address)
+        self.to, self.seconds, self.got, self.ended, self.took = to, seconds, [], None, None
+        self.done = asyncio.Event()
+
+    async def setup(self):
+        agent = self
+
+        class Ask(OneShot):
+            async def run(self):
+                started = agent.clock.monotonic()
+                with agent.conversation(deadline=agent.clock.deadline(agent.seconds), expect=agent.to) as c:
+                    for to in agent.to:
+                        await c.send(I40Message(ASK, agent.address, to, c.id, reply_by=c.reply_by))
+                    async for answer in c.answers(types=(ANSWER,)):
+                        agent.got.append(answer.sender)
+                    agent.ended = c.ended
+                agent.took = agent.clock.monotonic() - started
+                agent.done.set()
+
+        self.add_behaviour(Ask())
+
+
+def ask(delays: dict, seconds: float):
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            answerers = [Answerer(name, delay) for name, delay in delays.items()]
+            for a in answerers:
+                await a.start()
+            asker = Asker("asker", list(delays), seconds)
+            await asker.start()
+            await asker.done.wait()
+            return asker, runtime.tracer
+    return run(main(), SimClock())
+
+
+def test_a_conversation_ends_when_every_awaited_agent_has_answered():
+    asker, _ = ask({"a": 1.0, "b": 2.0, "c": 3.0}, seconds=10)
+    assert asker.got == ["a", "b", "c"] and asker.ended == "completed" and asker.took == 3.0
+
+
+def test_a_conversation_ends_at_its_deadline_without_the_late_answers():
+    asker, _ = ask({"a": 1.0, "b": 20.0, "c": None}, seconds=10)
+    assert asker.got == ["a"] and asker.ended == "deadline" and asker.took == 10.0
+
+
+def test_a_message_goes_to_the_behaviours_whose_filter_it_matches():
+    async def main():
+        async with Runtime():
+            answerer = Answerer("a")
+            await answerer.start()
+            sender = Agent("s")
+            await sender.start()
+            for kind in (IGNORED, "nobody's", IGNORED):
+                await sender.send(I40Message(kind, "s", "a", new_id()))
+            await asyncio.sleep(0.1)
+            return answerer.others
+    assert run(main(), SimClock()) == [IGNORED, IGNORED]
+
+
+def test_liveliness_follows_the_agents_life():
+    async def main():
+        async with Runtime() as runtime:
+            watch = await runtime.transport.watch_alive("**")
+            agent = Agent("resource-1")
+            await agent.start()
+            came = await watch.get(1)
+            await agent.stop()
+            went = await watch.get(1)
+            return came, went, await runtime.transport.alive("resource-1")
+    came, went, alive = run(main(), SimClock())
+    assert (came.key, came.kind, went.kind, alive) == ("resource-1", "put", "delete", False)
+
+
+def test_a_periodic_behaviour_runs_on_the_agents_clock():
+    async def main():
+        async with Runtime():
+            agent, ticks = Agent("ticker"), []
+            started = None
+
+            class Tick(Periodic):
+                async def run(self):
+                    ticks.append(agent.clock.monotonic() - started)
+
+            started = agent.clock.monotonic()
+            agent.add_behaviour(Tick(5.0))
+            await agent.start()
+            await agent.clock.sleep(21)
+            return ticks
+    assert run(main(), SimClock()) == [0.0, 5.0, 10.0, 15.0, 20.0]
+
+
+def test_every_message_and_decision_is_traced_with_its_causation_and_chained():
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            answerer = Answerer("a", 1.0)
+            await answerer.start()
+            agent = Agent("unit-agent")
+            agent.context.update(unit="urn:uuid:1234", batch="batch-1")
+            await agent.start()
+
+            class Work(OneShot):
+                async def run(self):
+                    with agent.correlated(step="Filling"):
+                        with agent.conversation(deadline=agent.clock.deadline(5), expect=["a"]) as c:
+                            await c.send(I40Message(ASK, agent.address, "a", c.id))
+                            answer = await c.receive(types=(ANSWER,))
+                            agent.decide("resource for Filling", "a", alternatives=[{"resource": "a", "score": 1}],
+                                         criteria="first answer", inputs=[answer.message_id])
+                            await c.send(I40Message(IGNORED, agent.address, "a", c.id))
+
+            work = agent.add_behaviour(Work())
+            await work.join()
+            return runtime.tracer
+    tracer = run(main(), SimClock())
+    mine = tracer.where(unit="urn:uuid:1234")                    # one unit's history: one query
+    assert [e["kind"] for e in mine] == ["lifecycle", "sent", "received", "decision", "sent", "conversation", "lifecycle"]
+    assert all(e["batch"] == "batch-1" for e in mine) and [e.get("step") for e in mine] == [None] + ["Filling"] * 5 + [None]
+    assert (mine[5]["reason"], mine[5]["messages"], mine[-1]["event"]) == ("closed", 3, "stopped")
+    last = mine[4]
+    assert [e["kind"] for e in tracer.causes(last)] == ["sent", "decision", "received"]   # why it was sent
+    assert tracer.causes(last)[-1]["message"]["frame"]["sender"]["identification"]["id"] == "a"
+    # The answerer's answer was caused by the ask it received.
+    answered = tracer.where(agent="a", kind="sent")[0]
+    assert answered["causation"] == mine[1]["message_id"]
+    assert verify(tracer.entries)
+    tampered = [dict(e) for e in tracer.entries]
+    tampered[3]["chosen"] = "someone else"
+    assert not verify(tampered) and not verify(tracer.entries[:2] + tracer.entries[3:])
+
+
+def test_a_failing_handler_is_traced_and_the_next_message_handled():
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            agent, handled = Agent("fragile"), []
+
+            class Fragile(OnMessage):
+                async def handle(self, message):
+                    if message.type == "bad":
+                        raise RuntimeError("cannot")
+                    handled.append(message.type)
+
+            agent.add_behaviour(Fragile())
+            await agent.start()
+            sender = Agent("s")
+            await sender.start()
+            for kind in ("bad", "good"):
+                await sender.send(I40Message(kind, "s", "fragile", new_id()))
+            await asyncio.sleep(0.1)
+            return handled, runtime.tracer.where(agent="fragile", kind="error")
+    handled, errors = run(main(), SimClock())
+    assert handled == ["good"] and errors[0]["error"] == "RuntimeError: cannot" and errors[0]["where"] == "Fragile"
+
+
+def test_names_are_one_key_chunk():
+    with pytest.raises(ValueError):
+        Agent("filling@localhost")
