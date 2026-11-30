@@ -1,5 +1,10 @@
 """A product agent: one per product to make (an order of three vials has three). It walks its
-product's steps (the Production Sequence of the product's AAS) and asks for one at a time.
+product's bill of processes (the Production Sequence 4.0 of the product's AAS, ``bop``): each round
+it takes the decisions the steps' outputs allow, then asks for the next ready step (the first by its
+Order for now; quotes and bookings choose later, mas-framework.md 5.1). Each choice is journaled: the
+branch taken and why, the step chosen among the ready set, with the frontier and the remaining work.
+A product with only the Production Sequence 2.0 has its steps asked for in their order. A call (a
+part made on the line, a child unit) is not run yet: it ends the product.
 
 For a step: a call for proposals with the step's required capability to every resource agent it
 knows; answers are taken until each has answered or the call's replyBy has passed; of the proposals
@@ -41,6 +46,7 @@ from aaspire_mas import Agent, Conversation, Match, OnMessage, OneShot
 
 from ..protocols import bidding as i40
 from .aas import HELD_BY, Offer, request, state_element, state_of, steps, transport_request
+from .bop import CALL, DECISION, Node, Walk, read as read_bop
 from .orders import ORDERING
 
 ROLE = i40.REQUESTER
@@ -66,7 +72,8 @@ class Done:
 class ProductAgent(Agent):
     def __init__(self, address: str, product: dict, resources: Callable[[], list[str]],
                  answer_seconds: float = 3.0, step_seconds: float = 600.0, retries: int = 1,
-                 again_seconds: float = 1.0, report_to: tuple[str, str] | None = None, runtime=None):
+                 again_seconds: float = 1.0, report_to: tuple[str, str] | None = None, count: int | None = None,
+                 horizon: int = 3, runtime=None):
         super().__init__(address, runtime)
         self.product, self.resources = product, resources
         self.answer_seconds, self.step_seconds, self.retries = answer_seconds, step_seconds, retries
@@ -77,6 +84,9 @@ class ProductAgent(Agent):
         self.finished = asyncio.Event()
         self.unit = f"urn:uuid:{uuid.uuid4()}"                   # the unit it makes (D35)
         self.context.update(unit=self.unit, product=self.name)
+        self.bop = read_bop(product)                             # its bill of processes, if it has one
+        self.walk = Walk(self.bop, count) if self.bop is not None else None
+        self.horizon = horizon                                   # how far its look-ahead goes (steps)
 
     @property
     def name(self) -> str:
@@ -84,7 +94,9 @@ class ProductAgent(Agent):
 
     @property
     def complete(self) -> bool:
-        """Every step of the product was carried out."""
+        """Every step of the product was carried out (of its bill of processes: on the branches taken)."""
+        if self.walk is not None:
+            return self.walk.finished
         return {s.name for s in steps(self.product)} <= {d.step for d in self.history if d.outcome == "done"}
 
     @property
@@ -129,18 +141,14 @@ class Order(OneShot):
     async def run(self) -> None:
         agent: ProductAgent = self.agent
         try:
-            for step in steps(agent.product):
-                # A step that fails is asked for again, of the others (``retries`` times).
-                left_out: set[str] = set()
-                with agent.correlated(step=step.name):
-                    for _ in range(1 + agent.retries):
-                        done = await self.ask(step.name, step.required, left_out)
-                        agent.history.append(done)
-                        if done.outcome != "failed" or done.agent is None:
-                            break
-                        left_out.add(done.agent)
-                if done.outcome != "done":
-                    break
+            if agent.walk is not None:
+                await self.along(agent.walk)
+            else:
+                for step in steps(agent.product):
+                    with agent.correlated(step=step.name):
+                        done = await self.attempt(step.name, step.required)
+                    if done.outcome != "done":
+                        break
         finally:
             if agent.held_by:                  # the product is off its carrier: the carrier is free
                 with agent.correlated(step=RELEASE):
@@ -150,6 +158,49 @@ class Order(OneShot):
                 await self.send(i40.I40Message(i40.DONE if agent.complete else i40.FAILED, agent.address, orderer,
                                                conversation, agent.record(), ROLE, protocol=ORDERING))
             agent.finished.set()
+
+    async def along(self, walk: Walk) -> None:
+        """The bill of processes, round by round, until no step is ready (finished, or a step failed)."""
+        agent: ProductAgent = self.agent
+        while True:
+            for taken in walk.resolve():
+                node, condition = taken.node, taken.node.condition
+                with agent.correlated(step=node.id):
+                    agent.decide(f"branch at {node.id}", taken.label,
+                                 alternatives=[b.id for b in node.branches] if node.kind == DECISION else ["runs", "skipped"],
+                                 criteria=f"{condition.step}.{condition.output} {condition.operator} {condition.expected}"
+                                 if condition.type == "comparison" else f"every {condition.every}th product",
+                                 value=walk.outputs.get(condition.step, {}).get(condition.output), why=taken.why or None)
+            ready = walk.ready()
+            if not ready:
+                return
+            node = ready[0]
+            agent.decide("next step", node.id, alternatives=[n.id for n in ready],
+                         criteria="the first ready by its Order", frontier=[n.id for n in walk.frontier(agent.horizon)],
+                         remaining=walk.remaining())
+            with agent.correlated(step=node.id):
+                done = await self.attempt(node.id, node.required[0]) if node.kind != CALL and node.required else self.cannot(node)
+            if done.outcome != "done":
+                return
+            walk.complete(node.id, {o: done.results[o] for o in node.outputs if o in done.results})
+
+    def cannot(self, node: Node) -> Done:
+        done = Done(node.id, outcome="nobody", detail=f"{node.part} is a part made on the line: calls are not run yet"
+                    if node.kind == CALL else f"{node.id} names no required capability")
+        self.agent.history.append(done)
+        return done
+
+    async def attempt(self, name: str, required: dict) -> Done:
+        """A step, asked for again of the others when it fails (``retries`` times); its last attempt."""
+        agent: ProductAgent = self.agent
+        left_out: set[str] = set()
+        for _ in range(1 + agent.retries):
+            done = await self.ask(name, required, left_out)
+            agent.history.append(done)
+            if done.outcome != "failed" or done.agent is None:
+                break
+            left_out.add(done.agent)
+        return done
 
     async def call(self, required: dict, resources: list[str]) -> tuple[str, list, int, int]:
         """One call for proposals: its conversation, the proposals, the refusals, and how many of

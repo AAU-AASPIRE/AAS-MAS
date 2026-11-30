@@ -105,17 +105,19 @@ class Executor:
 
 
 class SimulatedExecutor(Executor):
-    """No module: a skill takes ``seconds``; ``fail`` names skills that fail."""
+    """No module: a skill takes ``seconds``; ``fail`` names skills that fail; ``results`` what a skill
+    reports, by its name (its outputs by name, e.g. an inspection's {"TopPassed": True})."""
 
-    def __init__(self, seconds: float = 0.2, fail: tuple[str, ...] = ()):
+    def __init__(self, seconds: float = 0.2, fail: tuple[str, ...] = (), results: dict[str, dict] | None = None):
         self.seconds, self.fail, self.ran = seconds, fail, []
+        self.results = results or {}
 
     async def run(self, offer: Offer, session: str) -> Result:
         await clock.current().sleep(self.seconds)
         self.ran.append((offer.skill, dict(offer.arguments)))
         if offer.skill in self.fail:
             raise Failed(f"{offer.skill} failed (simulated)")
-        return Result(offer.skill)
+        return Result(offer.skill, dict(self.results.get(offer.skill, {})))
 
 
 class OpcUaExecutor(Executor):
