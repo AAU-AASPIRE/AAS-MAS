@@ -38,7 +38,7 @@ from aaspire_mas import clock
 from .aas import Offer
 
 MANAGEMENT_PORT = 61499
-HMI = Path(__file__).resolve().parents[2] / "aaspire-tools"           # modlink, in aaspire-tools beside this repository
+HMI = Path(__file__).resolve().parents[3] / "aaspire-tools"           # modlink, in aaspire-tools beside this repository
 
 
 class Failed(RuntimeError):
@@ -157,7 +157,7 @@ class OpcUaExecutor(Executor):
 # The PackML module states and the skill states the module rules number (modgen.library).
 IDLE, EXECUTE = 4, 6
 SUCCEEDED, FAILED, ABORTED = 3, 4, 5
-SECRETS = Path(__file__).resolve().parents[2] / "deploy" / "aas" / ".env"
+SECRETS = Path(__file__).resolve().parents[3] / "deploy" / "aas" / ".env"
 
 
 class DmpExecutor(Executor):

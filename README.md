@@ -14,9 +14,9 @@ The resource agents run a skill over the module's OPC UA server ([modlink](https
 
 ```powershell
 python -m pip install -e ".[test]"
-python -m lineagents --aas http://localhost:8081 --mqtt localhost:1883     # an agent per module, started on the AAS server's events; Zenoh on :7447
+python -m aaspire_mas --aas http://localhost:8081 --mqtt localhost:1883     # an agent per module, started on the AAS server's events; Zenoh on :7447
 python -m pytest                                                            # with the aseptic line and the tools beside this repository
 ```
 
 The broker runs in the lab stack ([deploy](https://github.com/AAU-AASPIRE/deploy), `aas/`).
-The package is still called `lineagents`. Part of [AASPIRE](https://github.com/AAU-AASPIRE/aaspire).
+One package, `aaspire_mas`: the runtime, `aaspire_mas.protocols` and the line's agents in `aaspire_mas.line`. Part of [AASPIRE](https://github.com/AAU-AASPIRE/aaspire).

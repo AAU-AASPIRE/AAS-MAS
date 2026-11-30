@@ -19,11 +19,11 @@ sys.path[:0] = [str(ROOT / "AAS-MAS"), str(ROOT / "aseptic-line" / "cell" / "exa
 
 import example_line                                                         # noqa: E402
 from aaspire_mas import Runtime, SimClock, run                               # noqa: E402
-from lineagents.aas import (HOLDING, OCCUPANCY, Offer, is_module, offer, request, station,      # noqa: E402
+from aaspire_mas.line.aas import (HOLDING, OCCUPANCY, Offer, is_module, offer, request, station,      # noqa: E402
                             transport_request)
-from lineagents.execute import SimulatedExecutor                             # noqa: E402
-from lineagents.product import RECEIVE, RELEASE, TRANSPORT, ProductAgent     # noqa: E402
-from lineagents.resource import ResourceAgent                                # noqa: E402
+from aaspire_mas.line.execute import SimulatedExecutor                             # noqa: E402
+from aaspire_mas.line.product import RECEIVE, RELEASE, TRANSPORT, ProductAgent     # noqa: E402
+from aaspire_mas.line.resource import ResourceAgent                                # noqa: E402
 
 
 @pytest.fixture(scope="module")

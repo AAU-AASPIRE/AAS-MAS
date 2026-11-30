@@ -30,7 +30,7 @@ from typing import Awaitable, Callable
 
 from aaspire_mas import Agent, Match, OnMessage
 
-from . import i40
+from ..protocols import bidding as i40
 from .aas import HELD_BY, HOLDING, OCCUPANCY, AasServer, Offer, offer, state_element, state_of
 from .execute import Executor, Failed, reconfigure
 

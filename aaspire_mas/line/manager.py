@@ -10,7 +10,7 @@ broker the AAS server publishes its events to) it reads the server as soon as a 
 created, changed or deleted, and every ``every`` seconds anyway. It also answers who the resource
 agents are, so a product agent knows whom to call.
 
-Orders come to the order agent (``orders``, lineagents.orders) as messages, or over HTTP with
+Orders come to the order agent (``orders``, aaspire_mas.line.orders) as messages, or over HTTP with
 ``http`` (a port: ``POST /orders``, ``GET /orders``); the manager starts a product agent for each unit
 (``<product idShort>-<n>``, ``n`` counting up from 1 while the manager runs). The agents run in the
 runtime the manager is made in (its transport: in-process, or Zenoh to reach other processes).
@@ -127,7 +127,7 @@ class Manager:
         deleted; the submodels' likewise): each pokes the manager to read the server again."""
         import paho.mqtt.client as mqtt
         host, _, port = broker.partition(":")
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"lineagents-{os.getpid()}")
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"aaspire-mas-{os.getpid()}")
         client.on_connect = lambda c, *a: c.subscribe([("aas-repository/+/shells/+", 0), ("sm-repository/+/submodels/+", 0),
                                                        ("aas-repository/+/shells/+/submodels/+", 0)])
         client.on_message = lambda c, u, message: loop.call_soon_threadsafe(self._poke.set)

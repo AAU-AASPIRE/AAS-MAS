@@ -23,7 +23,7 @@ A step that fails is asked for again of the other resource agents (``retries`` t
 proposes for, or that fails each time, ends the product (what was done, each attempt and each
 transport and each change of custody, is in ``history``). ``report_to`` (whoever ordered, the order's conversation) is informed
 at the end: ``informConfirm`` with the steps when every step was done, else ``failure``
-(lineagents.orders).
+(aaspire_mas.line.orders).
 
 Each call for proposals is a conversation: its answers are taken until every resource agent asked has
 answered or the call's replyBy has passed; a proposal that comes after its call is over is rejected,
@@ -39,7 +39,7 @@ import uuid
 
 from aaspire_mas import Agent, Conversation, Match, OnMessage, OneShot
 
-from . import i40
+from ..protocols import bidding as i40
 from .aas import HELD_BY, Offer, request, state_element, state_of, steps, transport_request
 from .orders import ORDERING
 

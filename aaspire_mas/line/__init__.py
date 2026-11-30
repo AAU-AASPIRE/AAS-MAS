@@ -1,7 +1,5 @@
-"""lineagents: the agents of the filling line (on aaspire_mas, the I4.0 language of VDI/VDE 2193).
+"""aaspire_mas.line: the agents of the filling line (the I4.0 language of VDI/VDE 2193).
 
-- ``i40``: the bidding protocol's types and roles (VDI/VDE 2193-2), in the I4.0 language's messages
-  (``aaspire_mas.message``);
 - ``aas``: what an agent reads from the AAS server: a module's environment, what it offers for a
   required capability, a product's steps;
 - ``resource``: a resource agent, one per module (and the planar table's shuttles): it bids for a

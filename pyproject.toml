@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "aas-mas"
+name = "aaspire-mas"
 version = "0.1.0"
 description = "The AASPIRE line's agents and their runtime: order, product and resource agents that bid for process steps using the AASs' capabilities (VDI/VDE 2193), in-process or over Zenoh"
 readme = "README.md"
@@ -16,10 +16,10 @@ dependencies = ["aaspire-tools @ git+https://github.com/AAU-AASPIRE/aaspire-tool
 test = ["pytest>=7,<9", "asyncua>=1.1"]
 
 [project.scripts]
-lineagents = "lineagents.__main__:main"
+aaspire-mas = "aaspire_mas.line.__main__:main"
 
 [tool.setuptools]
-packages = ["aaspire_mas", "lineagents"]
+packages = ["aaspire_mas", "aaspire_mas.line", "aaspire_mas.protocols", "aaspire_mas.transport"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -40,7 +40,7 @@ def manager(tmp_path):
         pytest.skip(f"no AAS server at {AAS} (deploy/aas.py up, and the example line published)")
     endpoint, log, http = f"tcp/127.0.0.1:{free_port()}", tmp_path / "manager.log", free_port()
     with open(log, "w", encoding="utf-8") as out:          # a file: a pipe nobody reads would stop it
-        process = subprocess.Popen([sys.executable, "-m", "lineagents", "--aas", AAS, "--listen", endpoint,
+        process = subprocess.Popen([sys.executable, "-m", "aaspire_mas", "--aas", AAS, "--listen", endpoint,
                                     "--executor", "simulated", "--http", str(http), "--stay"], cwd=ROOT, stdout=out,
                                    stderr=subprocess.STDOUT,
                                    env={**os.environ, "PYTHONPATH": str(ROOT / "AAS-MAS"), "PYTHONUTF8": "1"})
@@ -74,8 +74,8 @@ async def connected(runtime):
 """
 
 ORDER = CONNECT + """
-from lineagents.aas import AasServer
-from lineagents.product import ProductAgent
+from aaspire_mas.line.aas import AasServer
+from aaspire_mas.line.product import ProductAgent
 
 aas, endpoint = sys.argv[2], sys.argv[3]
 server = AasServer(aas)
@@ -122,7 +122,7 @@ def test_a_product_agent_in_another_process_orders_over_zenoh(manager, tmp_path)
 
 
 CUSTOMER = CONNECT + """
-from lineagents.orders import order_message
+from aaspire_mas.line.orders import order_message
 
 endpoint = sys.argv[2]
 received = []

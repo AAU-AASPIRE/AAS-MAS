@@ -1,9 +1,9 @@
 """Orders: an order of a product in a quantity goes to the order agent (``orders@<domain>``, in the
 manager's process), which starts a product agent for each unit; each product agent carries out its
-product's steps (lineagents.product) and informs whoever ordered when its product is done or cannot
+product's steps (aaspire_mas.line.product) and informs whoever ordered when its product is done or cannot
 be.
 
-The messages are the I4.0 language's (lineagents.i40) under a protocol of the lab's own: VDI/VDE
+The messages are the I4.0 language's (aaspire_mas.message) under a protocol of the lab's own: VDI/VDE
 2193-2 has the bidding, not the ordering.
 
 | Message | From → to | Carries |
@@ -22,7 +22,7 @@ from typing import Awaitable, Callable
 
 from aaspire_mas import Agent, Match, OnMessage
 
-from . import i40
+from ..protocols import bidding as i40
 
 ORDERING = "https://smartproductionlab.aau.dk/agents/ordering"
 ORDER, CONFIRM = "order", "orderConfirm"

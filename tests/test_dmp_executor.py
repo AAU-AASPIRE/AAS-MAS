@@ -1,4 +1,4 @@
-"""A resource agent's skill run through the AAS server and the DMP (lineagents.execute.DmpExecutor): the
+"""A resource agent's skill run through the AAS server and the DMP (aaspire_mas.line.execute.DmpExecutor): the
 filling module on FORTE with its simulator, its AASs published to the lab stack on this computer with
 its interface where the DMP's container reaches it, Dispensing run by invoking its Operations and
 followed in InfluxDB. The setup is the DMP's own live test's (cell/tests/test_dmp_live.py).
@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "AAS-MAS"), str(ROOT / "aseptic-line" / "cell" / "tests")]
 
 from test_dmp_live import REPOSITORY, UA_PORT, filling, installed, published, stack   # noqa: E402, F401 (fixture)
-from lineagents.aas import Offer                                                         # noqa: E402
-from lineagents.execute import DmpExecutor                                               # noqa: E402
+from aaspire_mas.line.aas import Offer                                                         # noqa: E402
+from aaspire_mas.line.execute import DmpExecutor                                               # noqa: E402
 from aaspire_mas import run                                                              # noqa: E402
 
 

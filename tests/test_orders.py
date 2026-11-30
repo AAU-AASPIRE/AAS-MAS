@@ -15,12 +15,12 @@ sys.path[:0] = [str(ROOT / "AAS-MAS"), str(ROOT / "aseptic-line" / "cell" / "exa
 
 import example_line                                                         # noqa: E402
 from aaspire_mas import Agent, OneShot, Runtime, SimClock, run               # noqa: E402
-from lineagents import i40                                                   # noqa: E402
-from lineagents.aas import is_module                                         # noqa: E402
-from lineagents.execute import SimulatedExecutor                             # noqa: E402
-from lineagents.orders import CONFIRM, OrderAgent, order_message             # noqa: E402
-from lineagents.product import ProductAgent                                  # noqa: E402
-from lineagents.resource import ResourceAgent                                # noqa: E402
+from aaspire_mas.protocols import bidding as i40                                                   # noqa: E402
+from aaspire_mas.line.aas import is_module                                         # noqa: E402
+from aaspire_mas.line.execute import SimulatedExecutor                             # noqa: E402
+from aaspire_mas.line.orders import CONFIRM, OrderAgent, order_message             # noqa: E402
+from aaspire_mas.line.product import ProductAgent                                  # noqa: E402
+from aaspire_mas.line.resource import ResourceAgent                                # noqa: E402
 
 
 class Watched(SimulatedExecutor):

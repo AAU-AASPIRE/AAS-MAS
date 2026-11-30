@@ -1,12 +1,12 @@
-"""python -m lineagents: the line's agents.
+"""python -m aaspire_mas: the line's agents.
 
-    python -m lineagents --aas http://localhost:8081                                  # a resource agent per module
-    python -m lineagents --aas http://localhost:8081 --order Vial2mLAAS:3             # ... and three vials
-    python -m lineagents --aas http://localhost:8081 --mqtt localhost:1883 --http 8095   # the lab stack
+    python -m aaspire_mas --aas http://localhost:8081                                  # a resource agent per module
+    python -m aaspire_mas --aas http://localhost:8081 --order Vial2mLAAS:3             # ... and three vials
+    python -m aaspire_mas --aas http://localhost:8081 --mqtt localhost:1883 --http 8095   # the lab stack
 
 The manager starts a resource agent for every module the AAS server holds and keeps them in step with
-it, and the order agent, which starts a product agent for every product ordered (lineagents.manager,
-lineagents.orders). The agents talk over Zenoh: this process listens (``--listen``, by default
+it, and the order agent, which starts a product agent for every product ordered (aaspire_mas.line.manager,
+aaspire_mas.line.orders). The agents talk over Zenoh: this process listens (``--listen``, by default
 ``tcp/0.0.0.0:7447``) and agents in other processes connect to it, or every process connects to a
 Zenoh router (``--connect``). ``--transport inprocess`` keeps every agent in this process. Skills run
 on the modules over OPC UA (``--executor opcua``), through the AAS server and the DMP (``--executor
@@ -65,7 +65,7 @@ async def main_async(args) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="lineagents", description=__doc__,
+    parser = argparse.ArgumentParser(prog="aaspire-mas", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--aas", required=True, help="the AAS server, e.g. http://localhost:8081")
     parser.add_argument("--line", default="lab", help="the line: the agents' keys are under aaspire/<line>/")
