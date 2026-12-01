@@ -2,6 +2,7 @@
 
     python -m aaspire_mas.baby --units 6 --wip 3                         # one process, simulated time
     python -m aaspire_mas.baby --units 6 --fault capper-1:1 --take-out filler-2
+    python -m aaspire_mas.baby --table lab --policy nearest       # the lab's table, two fillers, travel
     python -m aaspire_mas.baby --transport zenoh --scale 0.1 --units 3   # one process over Zenoh, wall time
     python -m aaspire_mas.baby --transport zenoh --role resources --listen tcp/127.0.0.1:7447 --scale 0.1
     python -m aaspire_mas.baby --transport zenoh --role order --connect tcp/127.0.0.1:7447 --units 3 --scale 0.1
@@ -21,7 +22,7 @@ from aaspire_mas import Runtime, SimClock, run
 from aaspire_mas.governance import TAKE_OUT, order as give_order
 from aaspire_mas.journal import JournalTracer, MemoryJournal, MongoJournal
 
-from . import order, recipe, start, stations
+from . import lab, order, recipe, start, stations
 from .product import Settings
 
 
@@ -64,19 +65,27 @@ async def main_async(args) -> int:
     async with Runtime(transport(args), tracer=tracer) as runtime:
         clock = runtime.clock
         t0 = clock.now()
-        line = await start(f"supervisor-{args.role}-{os.getpid()}", stations(args.scale, faults) if args.role != "order" else {},
-                           journal, watch_line=args.role != "order")
+        settings = Settings(renew_seconds=5.0 * args.scale, answer_seconds=max(0.2, args.scale),
+                            again_seconds=args.scale, late_seconds=2.0 * args.scale)
+        if args.table == "lab":
+            skills, poses, steps, settings = lab(args.layout, args.scale, policy=args.policy, settings=settings)
+        else:
+            skills, poses, steps = stations(args.scale, faults), None, recipe(args.scale)
+            settings.policy = args.policy
+        line = await start(f"supervisor-{args.role}-{os.getpid()}", skills if args.role != "order" else {},
+                           journal, watch_line=args.role != "order", stations=poses)
         print(f"ready: {', '.join(sorted(runtime.agents))}", flush=True)
         for name in args.take_out:
             print(f"{name}: {await give_order(runtime.transport, name, TAKE_OUT, 'baby', 'taken out for the run')}", flush=True)
         if args.role == "resources":
             while True:
                 await asyncio.sleep(3600)
-        settings = Settings(renew_seconds=5.0 * args.scale, answer_seconds=max(0.2, args.scale),
-                            again_seconds=args.scale, late_seconds=2.0 * args.scale)
-        batch = await order(line, args.units, args.wip, recipe(args.scale), settings=settings)
+        batch = await order(line, args.units, args.wip, steps, settings=settings)
         await batch.done.wait()
         print(timeline(line, t0), flush=True)
+        if args.table == "lab":
+            travelled = sum(m.distance for u in batch.units for m in u.moves) / 1000
+            print(f"policy {args.policy}, {args.layout} layout: the units travelled {travelled:.1f} m", flush=True)
         if journal is not None:
             for _ in range(100):                                  # the outbox recorded
                 if not runtime.tracer.pending:
@@ -92,6 +101,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m aaspire_mas.baby", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--units", type=int, default=6)
+    parser.add_argument("--table", choices=("none", "lab"), default="none",
+                        help="lab: the stations around the lab's 3 x 4 table, units travelling between them")
+    parser.add_argument("--layout", choices=("asymmetric", "symmetric"), default="asymmetric",
+                        help="on the lab's table: the second filler farther away, or as far")
+    parser.add_argument("--policy", default="earliest-finish",
+                        help="how units choose stations: earliest-finish, nearest, fastest, least-loaded, weighted")
     parser.add_argument("--wip", type=int, default=3, help="units on the line at once")
     parser.add_argument("--scale", type=float, default=1.0, help="every time scaled (0.1: ten times faster)")
     parser.add_argument("--fault", action="append", default=[], help="station[:n]: its first skill fails n times")
