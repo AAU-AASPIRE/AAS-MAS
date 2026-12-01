@@ -39,6 +39,7 @@ except ImportError as e:                                       # pragma: no cove
                       "deps/planar-controller, beside aaspire-mas, or where PLANAR_CONTROLLER says") from e
 
 IDLE = (math.inf,)                    # a shuttle carrying no unit: below every unit
+WAIT = "wait"                         # a leg to a waiting place (a buffer), off the stations' way
 OUT_AFTER_S = 3.0                     # a shuttle in a fault (not an obstacle stop) this long: out of service
 
 
@@ -78,12 +79,20 @@ class PlannedTablePort:
         return [(station, a + self.t0, b + self.t0, c + self.t0) for station, a, b, c in self.table.schedule(shuttle)]
 
     def submit(self, shuttle: int, priority: tuple, legs: list[tuple], end: str | None, now: float) -> list[tuple]:
-        self.table.submit(shuttle, tuple(priority), self._visits(shuttle, legs), end, now - self.t0)
+        self._waits(shuttle, legs, now)
+        self.table.submit(shuttle, tuple(priority), self._visits(shuttle, [g for g in legs if g[1] != WAIT]), end,
+                          now - self.t0)
         return self._schedule(shuttle)
 
     def reroute(self, shuttle: int, legs: list[tuple], end: str | None, now: float) -> list[tuple]:
-        self.table.reroute(shuttle, self._visits(shuttle, legs), now - self.t0, end=end)
+        self._waits(shuttle, legs, now)
+        self.table.reroute(shuttle, self._visits(shuttle, [g for g in legs if g[1] != WAIT]), now - self.t0, end=end)
         return self._schedule(shuttle)
+
+    def _waits(self, shuttle: int, legs: list[tuple], now: float) -> None:
+        """A waiting leg: no visit of the planner's (the shuttle stays where it is routed to): there at once."""
+        if any(g[1] == WAIT for g in legs):
+            self._pending = getattr(self, "_pending", []) + [(now, shuttle, "arrived", WAIT)]
 
     def go(self, shuttle: int, now: float) -> None:
         self.table.go(shuttle, now - self.t0)
@@ -95,7 +104,9 @@ class PlannedTablePort:
         self.table.tick(t)
         events = self.table.events[self.seen:]
         self.seen = len(self.table.events)
-        return [((when if when is not None else t) + self.t0, xid, what, detail) for when, xid, what, detail in events]
+        pending, self._pending = getattr(self, "_pending", []), []
+        return pending + [((when if when is not None else t) + self.t0, xid, what, detail)
+                          for when, xid, what, detail in events]
 
     def idle(self, shuttle: int) -> bool:
         """At the end of its route (in the Infeed's queue), with nothing left to do."""
@@ -218,6 +229,7 @@ class CoordinatedTablePort:
             cells = sorted(lay.cells - owned)
         self.buffers = {f"B:{c[0]},{c[1]}": tuple(v * 1.0 for v in lay.center(c)) for c in cells}   # name: (x, y) m
         self.gone: set[int] = set()            # its product agent said go
+        self.waiting: dict[int, bool] = {}     # at a waiting place, said so (a leg to ``wait``)
         self._times = None
         self.table = self                      # what the live window reads (events, replans, log)
         self.timelines, self.executor = {}, _NoTracks()
@@ -240,12 +252,14 @@ class CoordinatedTablePort:
             return []
         self.priority[shuttle] = tuple(priority)
         self.legs[shuttle] = [list(leg) for leg in legs]
+        self.waiting[shuttle] = False
         return self._schedule(shuttle, now - self.t0)
 
     def reroute(self, shuttle, legs, end, now):
         if shuttle in self.out:                    # it cannot move: it goes nowhere (a person takes it off)
             return []
         self.legs[shuttle] = [list(leg) for leg in legs]
+        self.waiting[shuttle] = False
         if shuttle in self.docked:                 # held at a station it is not to finish at: let go
             self._leave(shuttle, now - self.t0, abandoned=True)
         return self._schedule(shuttle, now - self.t0)
@@ -340,6 +354,9 @@ class CoordinatedTablePort:
 
     def _onwards(self, x, t):
         key, station, earliest, duration, hold = self.legs[x][0]
+        if station == WAIT:
+            self._wait_off(x, t)
+            return
         chain = self._chain(station)
         dock, here = chain[0], self.at.get(x)
         if here == dock:
@@ -356,6 +373,20 @@ class CoordinatedTablePort:
         place = self._up_to(chain, here, x, first=1)    # into the queue (not the dock: not its turn)
         if place is not None:
             self._send(x, place, self.graph.stations[station].rz, t)
+
+    def _wait_off(self, x, t):
+        """A leg to a waiting place: to the free buffer nearest where it is (where it is, if it is on one or
+        none is free); there it stays until its next leg. Said once (``arrived``, ``wait``)."""
+        here = self.at.get(x)
+        free = [b for b in self.buffers if not self._taken(b, x)]
+        if here in self.buffers or not free:
+            if not self.waiting.get(x):
+                self.waiting[x] = True
+                self.events.append((t, x, "arrived", WAIT))
+            return
+        r = self.driver.read()[x]
+        best = min(free, key=lambda b: abs(self.buffers[b][0] - r.x) + abs(self.buffers[b][1] - r.y))
+        self._send(x, best, None, t)
 
     def _out_of_the_way(self, x, t):
         """Waiting on a station's dock that another shuttle is to go to next: to the free buffer slot

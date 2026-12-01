@@ -35,16 +35,19 @@ def test_the_units_negotiate_their_stations_and_the_table_carries_them_without_a
     planned, batch, t0, tracer, _ = line_run()
     assert all(u.complete for u in batch.units)
     assert planned.port.driver.collisions == []
+    legs = [bk for bk in planned.transport.bookings.bookings.values() if bk.step.startswith("to:")]
     for u in batch.units:
-        # each step called for only once its shuttle was docked at the station booked
-        docked = [e for e in tracer.where(agent=u.address, kind="transport") if e.get("event") == "docked"]
+        # each step called for only once its shuttle had carried it to the station booked: the leg called
+        # for at the transport agent (binding) like a step, its result the shuttle docked
+        carried = [e["to"] for e in tracer.where(agent=u.address, kind="transport") if e.get("event") == "carried"]
         accepted = [e for e in tracer.where(agent=u.address, kind="step") if e.get("event") == "accepted"]
-        assert [e["station"] for e in docked][:len(accepted)] == [e["resource"] for e in accepted]
+        assert [t for t in carried if t not in ("wait", "Outfeed")] == [e["resource"] for e in accepted]
+        assert carried[-1] == "Outfeed"                                     # unloaded at the end
         assert [d.step for d in u.history] == ["fill", "stopper", "cap", "inspect"]
-        # they cost their plans with the table's own travel times
+        # they cost their plans with the table's own travel times (its price list)
         assert isinstance(u.planner.travel, TableTravel) and u.planner.travel.times
-        # and the transport agent gave them the table's times
-        assert any(e.get("what") == "the table's times" for e in tracer.where(agent=u.address, kind="decision"))
+        # and booked their legs there, as they booked their steps at the stations
+        assert {bk.step for bk in legs if bk.unit == u.unit} >= {"to:fill", "to:stopper", "to:cap", "to:inspect"}
     found = measures(batch, t0, planned.transport.loaded_at)
     assert all(x["open"] > 0 and x["waiting filled open"] >= 0 for x in found["units"])
     # the fillers side by side: both used

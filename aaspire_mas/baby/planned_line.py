@@ -198,6 +198,11 @@ class NegotiationLog:
             if what == "shuttle":
                 return f"{who}: shuttle {self.xids.get(e.get('chosen'), e.get('chosen'))} for {str(e.get('unit', ''))[-6:]}"
             return None
+        if kind == "transport" and e.get("event") in ("carried", "not carried"):
+            shuttle = self.xids.get(e.get("shuttle"), e.get("shuttle"))
+            if e.get("event") == "carried":
+                return f"{who}: carried to {e.get('to')} on shuttle {shuttle}"
+            return f"{who}: not carried to {e.get('to')}: {str(e.get('why', ''))[:60]}"
         if kind == "step" and e.get("event") in ("accepted", "done", "failed"):
             return f"{who}: {e.get('node')} at {e.get('resource')} {e.get('event')}"
         if kind == "table" and e.get("event") in ("late", "unplanned", "rerouted", "fault"):

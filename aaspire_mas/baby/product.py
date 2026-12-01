@@ -15,11 +15,15 @@ no bill of processes and no matching). Each round:
 4. it **accepts** and waits for the result; a resource that gives none in time is ``Suspected``; a
    step that fails is planned again without that resource (``retries`` times).
 
-**Carried by the planar table** (``Settings.transport``: its transport agent, ``transport_agent.py``): the
-unit gets a shuttle once; after each plan it hands the plan (the stations booked, its priority) to the
-transport agent and takes the table's times back; it costs its plans with the table's own travel times
-(published: ``TableTravel``); instead of travelling it waits until its shuttle is docked at the station
-(``Docked``), and after the step's result it says go (the shuttle leaves). At the end it releases the shuttle.
+**Carried by the planar table** (``Settings.transport``: its transport agent, ``transport_agent.py``), a
+resource like the stations: the unit costs its plans with the table's travel times (its published price
+list, ``TableTravel``); it books each step's leg there beside the step (``Planner(carrier=...)``); when the
+step is due it confirms both, then **calls for proposals for the leg** (binding, to the station's agent),
+accepts the transport agent's proposal (its shuttle: a free one on the first leg) and waits for the
+result: docked at the station (the shuttle holds it there until its next leg is accepted), or a failure
+(its shuttle out of service: quarantine; the station blocked: planned without it). With nothing to do
+next it has its shuttle carried to a waiting place (``wait``), off the station; at the end, to the
+Outfeed (unloaded; a unit that did not finish is taken off the line there).
 
 At the end it gives its bookings back and publishes ``Released``. Restarted by its supervisor after a
 crash, it is the same unit (``previous``); a step it had accepted without a result is in question, and
@@ -42,12 +46,12 @@ from aaspire_mas.protocols.cnp import Initiator, LateProposals
 from aaspire_mas.protocols.events import (DOWN, LATE, PLAN_CHANGED, RECONFIGURED, RELEASED, RELOCATED, STEP_FAILED,
                                           SUSPECTED, Events)
 from aaspire_mas.protocols.modules import MODULE_FAULT, MODULE_STATE
-from aaspire_mas.protocols.planning import Graph, Planner, Slot, Task, priority
+from aaspire_mas.protocols.planning import Graph, Planner, Slot, Task, leg_of, priority
 from aaspire_mas.protocols.travel import Pose, TableTravel, TravelModel
 from aaspire_mas.protocols.quotes import QUOTING
 
 from .resource import required
-from .transport_agent import DOCKED, SHUTTLE_FAULT, STATION_BLOCKED
+from .transport_agent import OUTFEED, SHUTTLE_FAULT, STATION_BLOCKED, TRANSPORTING, WAIT
 
 
 @dataclass(frozen=True)
@@ -118,11 +122,10 @@ class RecipeProduct(Agent):
         self.at: Pose | None = self.settings.enter      # where the unit is on the table
         self.moves: list[Move] = []
         self.shuttle: int | None = None                   # carried by the table: its shuttle
-        self.schedule: list[dict] = []                    # the table's times for its stations
-        self.docked_at: str | None = None                 # the station its shuttle is docked at (until go)
-        self._docked = asyncio.Event()
+        self.docked_at: str | None = None                 # the station its shuttle holds it at (until its next leg)
+        self.shuttle_out = False                          # its shuttle went out of service
         self.planner = Planner(self, self.settings.horizon, self.settings.answer_seconds, policy=self.settings.policy,
-                               travel=self.settings.travel, position=lambda: self.at)
+                               travel=self.settings.travel, position=lambda: self.at, carrier=self.settings.transport)
         self.events = Events(self)
         self._replan = asyncio.Event()
         self.replan_why = ""
@@ -158,10 +161,10 @@ class RecipeProduct(Agent):
         for behaviour in (Work(), Renewals(self.settings.renew_seconds), Watch(), LateProposals()):
             self.add_behaviour(behaviour)
         if self.settings.transport:
-            self._docks = await self.events.subscribe(DOCKED, SHUTTLE_FAULT, history=False)
+            self._faults = await self.events.subscribe(SHUTTLE_FAULT, history=False)
             # a station blocked before this unit started counts too (the events' history)
             self._blocks = await self.events.subscribe(STATION_BLOCKED, history=True)
-            self.add_behaviour(DockWatch())
+            self.add_behaviour(FaultWatch())
             self.add_behaviour(BlockWatch())
 
     @property
@@ -214,8 +217,6 @@ class RecipeProduct(Agent):
     async def go(self) -> None:
         clock, settings = self.clock, self.settings
         plans, since = 0, clock.monotonic()
-        if settings.transport:
-            await self._get_shuttle()
         while not self.graph.finished and not self.quarantined:
             await self.unpaused()
             self._replan.clear()
@@ -227,19 +228,20 @@ class RecipeProduct(Agent):
                                           at=plan.head.agent if plan.head else "", steps=len(plan.slots),
                                           finish=plan.slots[-1].end if plan.slots else 0.0)
             head = plan.head
-            if settings.transport and head is not None:
-                await self._hand_over(plan)
             if head is None:
+                if settings.transport and self.docked_at is not None:
+                    await self.carry(WAIT)                 # nothing to do next: off the station meanwhile
                 if plan.waiting and clock.monotonic() - since < settings.step_seconds and plans < settings.replans * 10:
                     await self._wait(clock.now() + settings.again_seconds)
                     continue
                 self.history.append(Done(self.graph.ready()[0].id if self.graph.ready() else "", "nobody", detail=plan.why))
                 return
             if settings.transport:
-                if why := await self.planner.due(head.task.id, self.priority):
+                if why := (await self.planner.due(head.task.id, self.priority)
+                           or await self.planner.due(leg_of(head.task.id), self.priority)):
                     self.trace("plan", event="again", why=why)
                     continue
-                if not await self._carried(head) or self.paused or self.quarantined:
+                if not await self.carry(head.agent, head) or self.paused or self.quarantined:
                     self.trace("plan", event="again", why=self.replan_why or ("paused" if self.paused else "quarantine"))
                     continue
             else:
@@ -251,8 +253,6 @@ class RecipeProduct(Agent):
                     continue
                 await self.move(head.agent, head.station)
             done = await self.step(head)
-            if settings.transport and done is not None:
-                await self._go()
             if done is None:                               # refused: planned again
                 if plans > settings.replans:
                     self.history.append(Done(head.task.id, "nobody", head.agent, detail=f"planned {plans} times"))
@@ -344,9 +344,8 @@ class RecipeProduct(Agent):
     async def finish(self) -> None:
         await self.planner.release()
         if self.settings.transport:
-            if self.docked_at is not None:                # held at a station: let it go
-                await self._go()
-            await self._ask("release", complete=self.complete)
+            if self.shuttle is not None and not self.shuttle_out:
+                await self.carry(OUTFEED)                 # unloaded (or, not finished, taken off the line)
         elif self.complete and self.settings.exit is not None:
             await self.move("exit", self.settings.exit)
         if self.quarantined and not any(d.outcome == "quarantine" for d in self.history):
@@ -358,80 +357,84 @@ class RecipeProduct(Agent):
 
     # Carried by the planar table ----------------------------------------------------------------------
 
-    async def _ask(self, action: str, **data) -> dict:
-        """A query to the transport agent: its answer (empty if none came)."""
-        payload = json.dumps({"unit": self.unit, **data}).encode()
-        for sample in await self.runtime.transport.query(f"transport/{self.settings.transport}/{action}", payload,
-                                                         self.settings.answer_seconds * 5):
-            return json.loads(sample.payload or b"{}")
-        return {}
-
-    async def _get_shuttle(self) -> None:
-        while self.shuttle is None and self.running:
-            self.shuttle = (await self._ask("shuttle")).get("shuttle")
-            if self.shuttle is None:
-                await self.clock.sleep(self.settings.again_seconds)
-        self.trace("transport", event="shuttle", shuttle=self.shuttle)
-
-    async def _hand_over(self, plan) -> None:
-        """The plan to the transport agent: the stations booked, in order, and the unit's priority; the
-        table's times back. Held at a station it no longer goes to first: let go."""
-        if self.docked_at is not None and self.docked_at != plan.head.agent:
-            await self._go()
-        left = [t for t in self.graph.tasks if t not in self.graph.done]
-        legs = [{"step": s.task.id, "agent": s.agent, "start": s.start, "duration": s.end - s.start} for s in plan.slots]
-        found = await self._ask("plan", priority=json.loads(self.priority()), legs=legs,
-                                last=len(plan.slots) == len(left))
-        self.schedule = found.get("schedule", [])
-        now = self.clock.now()
-        booked = {s.agent: s.start for s in plan.slots}
-        self.decide("the table's times", [f"{s['station']} {s['arrive'] - now:+.1f}" for s in self.schedule],
-                    criteria="routed by the table among the other shuttles, by priority",
-                    late=[s["agent"] for s in self.schedule
-                          if s["agent"] in booked and s["arrive"] > booked[s["agent"]] + self.settings.late_seconds])
-
-    async def _carried(self, head) -> bool:
-        """Until its shuttle is docked at the head's station (True), or the plan is to be made again."""
-        while self.docked_at != head.agent:
-            self._docked.clear()
-            waiter = asyncio.ensure_future(self._docked.wait())
-            again = asyncio.ensure_future(self._replan.wait())
-            try:
-                await asyncio.wait({waiter, again}, timeout=self.settings.step_seconds,
-                                   return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                waiter.cancel()
-                again.cancel()
-            if self._replan.is_set() and self.docked_at != head.agent:
-                return False
-        self.at = head.station or self.at
+    async def carry(self, to: str, slot: Slot | None = None) -> bool:
+        """Its leg to ``to`` (a station's agent, ``wait`` or ``Outfeed``), as any step is asked for: called
+        for at the transport agent (binding), accepted, carried. True once there; False if refused or
+        failed (the plan is made again: its shuttle out of service, quarantine; the station blocked, planned
+        without it)."""
+        if to == self.docked_at:
+            return True
+        clock, settings = self.clock, self.settings
+        name = leg_of(slot.task.id) if slot else to
+        elements = [required(TRANSPORTING), _prop("To", to), _prop("Step", name),
+                    _prop("Start", float(slot.start if slot else clock.now())),
+                    _prop("Duration", float(slot.end - slot.start if slot else 0.0)),
+                    _prop("Priority", self.priority(slot.task.id if slot else None))]
+        initiator = Initiator(self)
+        with self.correlated(step=f"to {to}"):
+            asked = clock.monotonic()
+            while True:
+                round_ = await initiator.call(elements, to=[settings.transport], seconds=settings.answer_seconds)
+                if round_.proposals:
+                    break
+                if not round_.busy or clock.monotonic() - asked > settings.step_seconds or self.quarantined:
+                    return self._not_carried(to, _why(round_.refusals) or "no proposal")
+                await clock.sleep(settings.again_seconds)
+            proposal = round_.proposals[0]
+            offer = {e.get("idShort"): e.get("value") for c in proposal.elements for e in c.get("value") or []}
+            self.shuttle = int(offer["Shuttle"]) if offer.get("Shuttle") is not None else self.shuttle
+            self.docked_at = None
+            self.trace("transport", event="accepted", to=to, shuttle=self.shuttle)
+            await round_.accept(proposal)
+            result = await round_.result(settings.step_seconds)
+            if result is None or result.type != b.DONE:
+                return self._not_carried(to, "no result in time" if result is None else _why([result]))
+        self.docked_at = to if to not in (WAIT, OUTFEED) else None
+        if slot is not None:
+            self.at = slot.station or self.at
+        self.trace("transport", event="carried", to=to, shuttle=self.shuttle)
         return True
 
-    async def _go(self) -> None:
-        self.docked_at = None
-        await self._ask("go")
+    def _not_carried(self, to: str, why: str) -> bool:
+        self.trace("transport", event="not carried", to=to, why=why)
+        if "is blocked" in why and to not in (WAIT, OUTFEED):     # the station: planned without it
+            for step in self.graph.tasks:
+                if step not in self.graph.done:
+                    self.planner.left_out.setdefault(step, set()).add(to)
+        elif "its shuttle" in why and "out of service" in why and not self.quarantined:
+            self.shuttle_out = True
+            self.quarantined = why
+            self.decide("quarantine", "quarantine", alternatives=["wait", "quarantine"],
+                        criteria="its shuttle cannot move", shuttle=self.shuttle)
+        self.replan(f"not carried to {to}: {why}")
+        return False
 
 
-class DockWatch(Cyclic):
-    """Its shuttle docked at a station (the transport agent's ``Docked``)."""
+def _prop(name: str, value) -> dict:
+    kind = "xs:double" if isinstance(value, float) else "xs:string"
+    return {"modelType": "Property", "idShort": name, "valueType": kind, "value": str(value)}
+
+
+def _why(messages) -> str:
+    return "; ".join(t["text"] for m in messages for e in m.elements if e.get("idShort") == "Reason"
+                     for t in e.get("value") or [] if isinstance(t, dict))
+
+
+class FaultWatch(Cyclic):
+    """Its shuttle out of service (the transport agent's ``ShuttleFault``) while it is not being carried
+    (during a leg the leg's failure says it): its vial goes no further (a person takes it off)."""
     matches = NOTHING
     critical = False
 
     async def run(self) -> None:
         agent: RecipeProduct = self.agent
-        event = await agent._docks.get()
-        if event is not None and event.kind == SHUTTLE_FAULT and event.data.get("unit") == agent.unit:
-            # Its vial is on a shuttle that cannot move: it goes no further (a person takes it off).
+        event = await agent._faults.get()
+        if event is not None and event.data.get("unit") == agent.unit and not agent.shuttle_out:
+            agent.shuttle_out = True
             agent.quarantined = f"its shuttle {event.data.get('shuttle')} is out of service ({event.data.get('detail')})"
             agent.decide("quarantine", "quarantine", alternatives=["wait", "quarantine"],
                          criteria="its shuttle cannot move", shuttle=event.data.get("shuttle"))
             agent.replan("its shuttle is out of service")
-            agent._docked.set()
-            return
-        if event is not None and event.data.get("unit") == agent.unit:
-            agent.docked_at = str(event.data.get("agent"))
-            agent.trace("transport", event="docked", station=agent.docked_at)
-            agent._docked.set()
 
 
 class BlockWatch(Cyclic):
@@ -451,7 +454,6 @@ class BlockWatch(Cyclic):
                 agent.planner.left_out.setdefault(step, set()).add(blocked)
         if blocked in {resource for _, resource, _ in agent.planner.bookings}:
             agent.replan(f"{blocked} is blocked (a shuttle out of service on its dock)")
-            agent._docked.set()
 
 
 class Work(OneShot):
