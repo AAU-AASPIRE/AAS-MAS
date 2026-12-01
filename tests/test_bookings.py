@@ -5,6 +5,7 @@ import json
 from aaspire_mas.message import I40Message
 from aaspire_mas.protocols.bookings import (BOOK, BOOKED, BOOKING, CONFIRM, RENEW, STARTED, BookingList, answer,
                                             booked_of)
+from aaspire_mas.protocols.planning import priority
 
 
 def key(slack: float, unit: str) -> str:
@@ -44,3 +45,13 @@ def test_renew_and_confirm_name_the_bookings_that_overlap_now():
     confirmed = booked_of(answer(bookings, message(CONFIRM, BookingId=first[0].id), now + 2))
     assert confirmed[0].state == "confirmed" and [c.unit for c in confirmed[1]] == ["high"]
 
+
+def test_the_priority_key_ranks_least_slack_then_least_work_then_release():
+    now = 0.0
+    due_soon = priority(now, remaining=10.0, released=5.0, unit="a", due=30.0)
+    no_due = priority(now, remaining=1.0, released=0.0, unit="b")
+    less_work = priority(now, remaining=5.0, released=9.0, unit="c")
+    more_work = priority(now, remaining=8.0, released=1.0, unit="d")
+    critical = priority(now, remaining=50.0, released=9.0, unit="e", hold_critical=True)
+    ranked = sorted([no_due, due_soon, less_work, more_work, critical], key=json.loads)
+    assert [json.loads(k)[-1] for k in ranked] == ["e", "a", "b", "c", "d"]
