@@ -109,3 +109,13 @@ def test_the_transport_agent_restarted_after_a_crash_carries_on_with_what_it_car
     assert carrying and again is not planned.transport and running
     assert all(kept.get(u) == s for u, s in carrying.items() if u in kept) and kept     # the same shuttles
     assert all(u.complete for u in batch.units) and planned.port.driver.collisions == []
+
+
+def test_the_route_layout_is_the_one_made_for_the_table_the_pmc_has():
+    from planar.layout import Layout
+    from aaspire_mas.baby.planned_line import routes_for
+    assert routes_for(Layout(cols=4, rows=3)) == "sim-full"
+    assert routes_for(Layout(cols=4, rows=3, holes=frozenset({(2, 1)}))) == "sim"
+    assert routes_for(Layout(cols=3, rows=4, holes=frozenset({(2, 3)}))) == "lab"
+    with pytest.raises(ValueError, match="no route layout"):
+        routes_for(Layout(cols=5, rows=5))

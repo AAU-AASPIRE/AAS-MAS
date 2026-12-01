@@ -12,6 +12,10 @@ To stop a live run cleanly (it disconnects from the PMC; killed, it would leave 
 a file named ``stop`` in its ``--out`` folder. It also stops by itself when nothing has moved on for two
 minutes, or after 15 minutes.
 
+With ``--driver pmc`` the line takes the route layout made for the table the PMC has (``--table auto``, the
+default; a layout named for another table is refused): each layout says which table it is for (columns,
+rows, missing flyways), and the PMC says which it has.
+
 With ``--driver pmc`` the line runs on the agents' real clock and the table is Planar Motor's PMC (or its
 simulator, ``--pmc-ip``); ``--live`` shows it in a window as it goes (planar-controller's
 ``tools/demo_planned.py`` draws it): the shuttles on the table, each one's way ahead, the stations'
@@ -47,18 +51,35 @@ AGENTS = {"filler-1": "Filling", "filler-2": "Filling2", "stopper": "Stoppering"
           "inspector": "Inspection"}
 
 
-def routes(table: str) -> dict:
-    """The table's route layout, from planar-controller beside this repository."""
+def _routes_dir() -> Path:
     from .planar_port import RouteGraph  # noqa: F401  (finds planar-controller)
     import planar
-    path = Path(planar.__file__).resolve().parent.parent / "config" / "routes" / f"{table}.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    return Path(planar.__file__).resolve().parent.parent / "config" / "routes"
+
+
+def routes(table: str) -> dict:
+    """A route layout by name (planar-controller's ``config/routes/<name>.json``)."""
+    return json.loads((_routes_dir() / f"{table}.json").read_text(encoding="utf-8"))
 
 
 def layout(table: str):
-    from planar.layout import Layout
-    return {"lab": Layout(cols=3, rows=4, holes=frozenset({(2, 3)})),
-            "sim": Layout(cols=4, rows=3, holes=frozenset({(2, 1)}))}[table]
+    """The table a route layout is for (its ``table``)."""
+    from planar.planned import layout_of
+    return layout_of(routes(table))
+
+
+def routes_for(found) -> str:
+    """The route layout made for this table (a ``Layout``, as the PMC says it is): its name. ValueError
+    if there is none, or more than one."""
+    from planar.planned import table_of
+    table = (found.cols, found.rows, frozenset(found.holes))
+    names = sorted(p.stem for p in _routes_dir().glob("*.json")
+                   if "table" in (spec := json.loads(p.read_text(encoding="utf-8"))) and table_of(spec) == table)
+    if len(names) != 1:
+        missing = ", ".join(map(str, sorted(found.holes))) or "none"
+        raise ValueError(f"{'no' if not names else 'more than one'} route layout for a table of {found.cols} x "
+                         f"{found.rows} flyways (missing: {missing}){': ' + ', '.join(names) if names else ''}")
+    return names[0]
 
 
 def poses(spec: dict) -> dict[str, tuple[float, float, float]]:
@@ -286,6 +307,7 @@ async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str
         (out / "negotiation-log.txt").write_text("\n".join(port.table.log.lines) + "\n", encoding="utf-8")
         record.save(out / "record.json", runtime.tracer, batch, clock.now() - port.t0)
         found["home"] = {x: port.graph.place_at(r.x, r.y) for x, r in port.driver.read().items()}
+        found["stopped"] = stopped
     found["view"] = view
     return found
 
@@ -293,7 +315,9 @@ async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m aaspire_mas.baby.planned_line", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--table", choices=("lab", "sim"), default="lab")
+    p.add_argument("--table", default="auto",
+                   help="the route layout (planar-controller config/routes/<name>.json: lab, sim, sim-full); auto: "
+                        "with --driver pmc the one made for the table the PMC has, else lab")
     p.add_argument("--units", type=int, default=6)
     p.add_argument("--shuttles", type=int, default=3)
     p.add_argument("--priority", choices=("state", "slack", "fifo"), default="state")
@@ -307,6 +331,8 @@ def main(argv=None) -> int:
     p.add_argument("--grid", action="store_true",
                    help="every priority rule on 6 and 9 units, 3 and 4 shuttles: one line each")
     args = p.parse_args(argv)
+    if args.grid and args.table == "auto":
+        args.table = "lab"
     if args.grid:
         print(f"{'units':>5} {'shuttles':>8} {'rule':>6} {'done':>5} {'makespan':>9} {'open':>6} {'max':>6} "
               f"{'filled open':>11} {'max':>6} {'flow':>6} {'plans':>6}")
@@ -329,13 +355,23 @@ def main(argv=None) -> int:
         driver = PmcDriver(args.pmc_ip)
         for attempt in range(3):                    # right after another's disconnect it may fail once
             try:
-                driver.connect()
+                found_table = driver.connect()      # the table as the PMC has it
                 break
             except DriverError:
                 if attempt == 2:
                     raise
                 time.sleep(2.0)
         try:
+            # The route layout for the table the PMC has: chosen by it (auto), or checked against it.
+            from planar.planned import table_of
+            if args.table == "auto":
+                args.table = routes_for(found_table)
+            elif table_of(routes(args.table)) != (found_table.cols, found_table.rows, frozenset(found_table.holes)):
+                raise SystemExit(f"the route layout {args.table} is not for the table the PMC has "
+                                 f"({found_table.cols} x {found_table.rows}, missing: {sorted(found_table.holes)}); "
+                                 f"the one for it: {routes_for(found_table)}")
+            print(f"the PMC's table: {found_table.cols} x {found_table.rows} flyways, missing: "
+                  f"{sorted(found_table.holes) or 'none'}; the route layout: {args.table}", flush=True)
             spec = routes(args.table)
             infeed = spec["stations"]["Infeed"]
             places = [infeed["dock"][:2]] + infeed.get("queue", [])
@@ -353,6 +389,7 @@ def main(argv=None) -> int:
         finally:
             driver.close()                          # every pmclib program must (planar-controller's pmc-sim.ps1)
     else:
+        args.table = "lab" if args.table == "auto" else args.table
         found = run(batch_run(args.table, args.units, args.shuttles, args.priority, args.policy), SimClock())
     for u in found["units"]:
         print(f"{u['unit']:8} {u['filler']:9} open {u['open']:6.1f} s  waiting filled open {u['waiting filled open']:5.1f} s"
@@ -365,7 +402,10 @@ def main(argv=None) -> int:
         print(f"the shuttles at the end: {found['home']}", flush=True)
     if found.get("view") is not None:
         print(f"the log and the figures in {args.out.resolve()}", flush=True)
-        found["view"].finish(args.out)
+        done = f"{found['complete']} of {args.units} done, makespan {found.get('makespan', 0):.1f} s"
+        outcome = (f"Stopped ({found['stopped'].removesuffix(': stopped')}): {done}" if found.get("stopped")
+                   else f"Finished: {done}; the table is free (close the window to end)")
+        found["view"].finish(args.out, outcome=outcome)
     return 0 if found["complete"] == args.units else 1
 
 
