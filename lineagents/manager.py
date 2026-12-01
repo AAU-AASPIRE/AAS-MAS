@@ -29,7 +29,7 @@ import os
 from pathlib import Path
 import secrets
 
-from .aas import SYSTEM_TYPE, AasServer, is_module, station
+from .aas import SYSTEM_TYPE, AasServer, is_module, is_type, station
 from .execute import DmpExecutor, OpcUaExecutor, SimulatedExecutor, simulated_reconfigure
 from .orders import OrderAgent
 from .product import ProductAgent
@@ -183,6 +183,8 @@ class Manager:
         present = set()
         placed = []                                       # the AASs that place the modules on the table
         for shell in shells:
+            if is_type(shell):                            # a Type AAS (D39): no module, no line to place one on
+                continue
             kind = shell.get("assetInformation", {}).get("assetType") or ""
             if kind.endswith(SYSTEM_TYPE):
                 placed.append(await asyncio.to_thread(self.server.environment, shell))

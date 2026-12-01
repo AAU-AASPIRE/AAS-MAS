@@ -138,3 +138,15 @@ def test_without_a_way_to_reconfigure_the_step_fails():
     modules["FillingModuleAAS"] = with_bottom_up_filling(resources)
     history, _, _ = run(run_order(modules, bottom_up(products["PrefilledSyringe1mLAAS"])))
     assert history[0].outcome == "failed" and "cannot reconfigure" in history[0].detail
+
+
+def test_a_type_aas_is_no_module():
+    """D39: the Type AASs are published beside the instances; the Module type's asset type is a module's, but it is of kind Type and
+    stands for no module an agent could offer."""
+    from basyx.aas.adapter.json import json_serialization
+    from aas_model.types import build_type
+
+    module_type = json.loads(json_serialization.object_store_to_json(build_type("Module")))
+    assert not is_module(module_type)
+    resources, _ = example_line.build()
+    assert any(is_module(v) for v in resources.values())

@@ -91,9 +91,15 @@ class AasServer:
         return {"assetAdministrationShells": [shell], "submodels": submodels}
 
 
+def is_type(shell: dict) -> bool:
+    """A Type AAS (D39: one per kind, published beside the instances): no asset an agent could stand for."""
+    return shell.get("assetInformation", {}).get("assetKind") == "Type"
+
+
 def is_module(env: dict) -> bool:
-    """A module's AAS (not a component's, the line's or a product's)."""
-    return (shell_of(env).get("assetInformation", {}).get("assetType") or "").endswith(MODULE_TYPE)
+    """A module's AAS (not a component's, the line's, a product's, nor the Module type's)."""
+    shell = shell_of(env)
+    return not is_type(shell) and (shell.get("assetInformation", {}).get("assetType") or "").endswith(MODULE_TYPE)
 
 
 def submodel(env: dict, id_short: str) -> dict | None:
