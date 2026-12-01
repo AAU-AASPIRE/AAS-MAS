@@ -213,6 +213,10 @@ def constraints(module: dict, container: dict) -> list[tuple[str, str, str, obje
         for term in held:
             if isinstance(term, execution.And):
                 yield from terms(term.terms, kind)
+            elif isinstance(term, execution.Fluent) and term.property:                     # a bare Fluent: a boolean that holds
+                yield kind, term.property, "=", True
+            elif isinstance(term, execution.Not) and isinstance(term.term, execution.Fluent) and term.term.property:
+                yield kind, term.term.property, "!=", True                              # not known true
             elif isinstance(term, (execution.Condition, execution.Effect)) and term.property and term.op in OPERATORS:
                 operand = value(term.operand)
                 if operand is not None or term.op in ("unchanged", "measured"):
