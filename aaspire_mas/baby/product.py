@@ -34,6 +34,7 @@ from aaspire_mas.protocols.bookings import BOOKING
 from aaspire_mas.protocols.cnp import Initiator, LateProposals
 from aaspire_mas.protocols.events import (DOWN, LATE, PLAN_CHANGED, RECONFIGURED, RELEASED, RELOCATED, STEP_FAILED,
                                           SUSPECTED, Events)
+from aaspire_mas.protocols.modules import MODULE_FAULT, MODULE_STATE
 from aaspire_mas.protocols.planning import Graph, Planner, Slot, Task, priority
 from aaspire_mas.protocols.travel import Pose, TravelModel
 from aaspire_mas.protocols.quotes import QUOTING
@@ -131,7 +132,8 @@ class RecipeProduct(Agent):
             self.released_at = self.clock.now()
 
     async def setup(self) -> None:
-        self._events = await self.events.subscribe(RECONFIGURED, RELOCATED, STEP_FAILED, DOWN, history=False)
+        self._events = await self.events.subscribe(RECONFIGURED, RELOCATED, STEP_FAILED, DOWN, MODULE_FAULT, MODULE_STATE,
+                                                   history=False)
         self.publishes(*(f"events/{k}/{self.address}" for k in (PLAN_CHANGED, LATE, SUSPECTED, RELEASED)))
         for behaviour in (Work(), Renewals(self.settings.renew_seconds), Watch(), LateProposals()):
             self.add_behaviour(behaviour)
@@ -331,5 +333,7 @@ class Watch(Cyclic):
             return
         booked = {resource for _, resource, _ in agent.planner.bookings}
         source = str(event.data.get("agent") or event.source)
-        if event.kind in (RECONFIGURED, RELOCATED) or source in booked:
+        if event.kind == MODULE_STATE and event.data.get("state") != "Execute":
+            return                                       # a fault comes as ModuleFault; back in Execute: below
+        if event.kind in (RECONFIGURED, RELOCATED, MODULE_STATE) or source in booked:
             agent.replan(f"{event.kind} from {source}")

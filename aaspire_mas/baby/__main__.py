@@ -73,7 +73,7 @@ async def main_async(args) -> int:
             skills, poses, steps = stations(args.scale, faults), None, recipe(args.scale)
             settings.policy = args.policy
         line = await start(f"supervisor-{args.role}-{os.getpid()}", skills if args.role != "order" else {},
-                           journal, watch_line=args.role != "order", stations=poses)
+                           journal, watch_line=args.role != "order", stations=poses, module_seconds=0.2 * args.scale)
         print(f"ready: {', '.join(sorted(runtime.agents))}", flush=True)
         for name in args.take_out:
             print(f"{name}: {await give_order(runtime.transport, name, TAKE_OUT, 'baby', 'taken out for the run')}", flush=True)

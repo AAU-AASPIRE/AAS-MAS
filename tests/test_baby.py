@@ -73,9 +73,11 @@ def test_units_go_through_the_line_over_quotes_bookings_and_the_binding_call():
 
 
 def test_a_described_skill_is_created_only_when_a_proposal_that_needs_it_is_accepted():
+    """The scale weighs in 6 s, the inspector after a reconfiguration in 5 + 1.5 s: one unit prefers the
+    scale; six queue there, and the reconfiguration is worth it (whichever units rank above)."""
     async def main(units):
         async with Runtime(tracer=MemoryTracer()) as runtime:
-            line = await baby.start(resources=baby.stations())
+            line = await baby.start(resources={**baby.stations(), "scale": [Skill("Weigh", 6.0)]})
             seen = await line.supervisor.events.subscribe(RECONFIGURED)
             batch = await baby.order(line, units, wip=3)
             await batch.done.wait()
@@ -245,7 +247,7 @@ def test_the_line_over_zenoh_stations_in_one_runtime_units_in_another():
         endpoint = f"tcp/127.0.0.1:{free_port()}"
         scale = 0.05
         async with Runtime(ZenohTransport("baby-test", listen=[endpoint]), tracer=MemoryTracer()) as stations:
-            line = await baby.start("supervisor-stations", baby.stations(scale))
+            line = await baby.start("supervisor-stations", baby.stations(scale), module_seconds=0.01)
             async with Runtime(ZenohTransport("baby-test", connect=[endpoint]), tracer=MemoryTracer()) as units:
                 await asyncio.sleep(0.5)
                 orders = await baby.start("supervisor-units", watch_line=False)

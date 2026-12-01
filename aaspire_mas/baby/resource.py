@@ -9,8 +9,10 @@ agent creates a described skill only when a proposal that needs it is accepted, 
 decision and publishes ``Reconfigured``. It quotes from its booking list, proposes when it is free,
 holds a proposal until its decision, runs an accepted step (its duration on the agent's clock),
 publishes ``StepFailed`` when a step fails (``fails``: the next n runs fail, a fault for the tests),
-and drops the bookings of a unit that was released. Orders: pause (it quotes Unavailable, proposes
-nothing), take out and put back.
+and drops the bookings of a unit that was released. Its module is simulated (``SimulatedModule``):
+brought to Execute in its start-up, watched while it runs, every change and fault broadcast
+(``aaspire_mas.protocols.modules``). Orders: pause (it quotes Unavailable, proposes nothing), take out and
+put back, recover (its module to Execute again after a fault).
 """
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ from aaspire_mas.protocols.bookings import (BOOKING, DONE as BOOKED_DONE, FAILED
 from aaspire_mas.protocols.cnp import Awards, Calls, serve_calls
 from aaspire_mas.protocols.events import RECONFIGURED, RELEASED, RELOCATED, STEP_FAILED, Events
 from aaspire_mas.protocols.planning import timing_of
+from aaspire_mas.protocols.modules import (EXECUTE, MODULE_FAULT, MODULE_STATE, RECOVER, ModuleWatch, Moduled,
+                                           SimulatedModule, name as state_name)
 from aaspire_mas.protocols.travel import Stationed
 from aaspire_mas.protocols.quotes import AFTER_RECONFIGURATION, BUSY, CANNOT_DO, QUOTE, QUOTING, READY, REQUEST, UNAVAILABLE, Quote
 
@@ -74,14 +78,15 @@ def reasons(why: str, busy: bool = False) -> list[dict]:
     return found
 
 
-class SkillResource(Stationed, Agent):
+class SkillResource(Moduled, Stationed, Agent):
     kind = "resource"
     protocols = ((b.BIDDING, b.PROVIDER), (QUOTING, b.PROVIDER), (BOOKING, b.PROVIDER))
-    controls = Agent.controls + (TAKE_OUT, PUT_BACK)
+    controls = Agent.controls + (TAKE_OUT, PUT_BACK, RECOVER)
 
     def __init__(self, address: str, skills: list[Skill], station: tuple[float, float, float] | None = None,
-                 runtime=None):
+                 module: SimulatedModule | None = None, runtime=None):
         super().__init__(address, runtime)
+        self.module = module if module is not None else SimulatedModule()
         self.skills = {s.name: s for s in skills}
         self.station = station
         self.bookings = BookingList()
@@ -98,12 +103,17 @@ class SkillResource(Stationed, Agent):
     def key(self, skill: str) -> str:
         return f"cap/{skill}/{self.address}"
 
+    def module_port(self):
+        return self.module
+
     async def prepare(self) -> None:
         if not self.skills:
             raise NotReady(f"{self.address} has no skills")
+        self.publishes(f"events/{MODULE_STATE}/{self.address}", f"events/{MODULE_FAULT}/{self.address}")
+        await self.start_module()
 
     async def setup(self) -> None:
-        for behaviour in (Calls(), Awards(), Bookings(), Released()):
+        for behaviour in (Calls(), Awards(), Bookings(), Released(), ModuleWatch()):
             self.add_behaviour(behaviour)
         for skill in self.skills:
             await serve_calls(self, self.key(skill))
@@ -116,11 +126,13 @@ class SkillResource(Stationed, Agent):
     def describe(self) -> dict:
         return {"skills": [{"name": s.name, "built": s.built, "duration": s.duration, "setup": s.setup}
                            for s in self.skills.values()], "available": self.available,
+                "module": state_name(self.module_state),
                 "station": list(self.station) if self.station else None}
 
     async def publish_state(self) -> None:
         now = self.clock.now()
         state = {"resource": self.address, "available": self.available, "paused": self.paused,
+                 "module": state_name(self.module_state),
                  "station": list(self.station) if self.station else None,
                  "doing": list(self.doing) if self.doing else None, "time": now,
                  "bookings": [b.__dict__ for b in self.bookings.live(now)]}
@@ -134,6 +146,8 @@ class SkillResource(Stationed, Agent):
     def assess(self, name: str) -> tuple[str, Skill | None, str]:
         if not self.available or self.paused:
             return UNAVAILABLE, None, f"{self.address} is {'taken out' if not self.available else 'paused'}"
+        if not self.module_ok:
+            return UNAVAILABLE, None, f"{self.address}'s module is {state_name(self.module_state)}"
         skill = self.skills.get(name)
         if skill is None:
             return CANNOT_DO, None, f"{self.address} has no skill {name!r}"
@@ -214,6 +228,8 @@ class SkillResource(Stationed, Agent):
                 raise StepFailed(refused)
             self.bookings.mark(unit, step, STARTED)
             await clock.sleep(skill.duration)
+            if self.module.state != EXECUTE:
+                raise StepFailed(f"{self.address}'s module left Execute ({state_name(self.module.state)})")
             if skill.fails > 0:
                 skill.fails -= 1
                 raise StepFailed(f"{skill.name} failed on {self.address}")
@@ -251,6 +267,8 @@ class SkillResource(Stationed, Agent):
             await self._announce(self.lifecycle)
             await self.publish_state()
             return None
+        if action == RECOVER:
+            return await self.recover()
         found = await super().control(action, arguments)
         await self.publish_state()
         return found
