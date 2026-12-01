@@ -28,8 +28,11 @@ The binding call for proposals (VDI/VDE 2193-2) is the product agent's, for the 
 it is due; a booking is a plan, the station is the truth on the floor (D35, D37).
 
 **Priority** (5.5): computed, not negotiated: ``priority`` gives the key every agent computes the same
-way: hold-time critical first, then least slack (due − now − remaining work), then shortest remaining
-work, then release order, then the unit's id. Which key is best is the DES's question (12.4).
+way. Under the ``state`` rule (the default; the user, 1 Dec): by the unit's product state first, a filled
+open unit above an open one above a closed one (open, it is exposed to the room; filled and open, the
+most; closed, it can wait), then least slack (due − now − remaining work), then shortest remaining work,
+then release order, then the unit's id. ``slack`` leaves the state out (the key as it was); ``fifo`` is
+release order only. Which is best is measured (12.4).
 """
 from __future__ import annotations
 
@@ -45,6 +48,11 @@ from .quotes import BUSY, QUOTING, REQUEST, UNAVAILABLE, Quote, quotes_of
 from .travel import Pose, TravelModel
 
 NO_DUE = 1e12                   # the slack of a unit without a due time
+
+# A unit's product state, as its priority ranks it (``STATE_RANK``: smaller first).
+FILLED_OPEN, OPEN, CLOSED = "filled-open", "open", "closed"
+STATE_RANK = {FILLED_OPEN: 0, OPEN: 1, CLOSED: 2}
+RULES = ("state", "slack", "fifo")
 
 
 @dataclass
@@ -99,10 +107,25 @@ class Graph:
 
 
 def priority(now: float, remaining: float, released: float, unit: str, due: float | None = None,
-             hold_critical: bool = False) -> str:
-    """The unit's priority key (5.5), as bookings carry it: smaller ranks higher."""
+             hold_critical: bool = False, state: str | None = None, rule: str = "state") -> str:
+    """The unit's priority key (5.5), as bookings carry it: smaller ranks higher. ``state``: the unit's
+    product state (``FILLED_OPEN``, ``OPEN``, ``CLOSED``; None: unknown, ranked as open); ``rule``: one
+    of ``RULES``."""
+    if rule not in RULES:
+        raise ValueError(f"no priority rule {rule!r} (there are {', '.join(RULES)})")
+    if rule == "fifo":
+        return json.dumps([1, 0.0, 0.0, round(released, 3), unit])
     slack = NO_DUE if due is None else due - now - remaining
-    return json.dumps([0 if hold_critical else 1, round(slack, 3), round(remaining, 3), round(released, 3), unit])
+    rank = 0 if hold_critical else STATE_RANK.get(state, 1) if rule == "state" else 1
+    return json.dumps([rank, round(slack, 3), round(remaining, 3), round(released, 3), unit])
+
+
+Priorities = "str | Callable[[str], str]"      # a unit's key, or its key for a step (the state it will be in then)
+
+
+def key_for(priority_key, step: str) -> str:
+    """The priority a booking of ``step`` carries: the unit's key, or the key it gives for that step."""
+    return priority_key(step) if callable(priority_key) else priority_key
 
 
 def timing_element(after: float, duration: float, priority_key: str) -> dict:
@@ -244,13 +267,13 @@ class Planner:
 
     # Quotes -------------------------------------------------------------------------------------------
 
-    async def quotes(self, task: Task, after: float, priority_key: str) -> list[Quote]:
+    async def quotes(self, task: Task, after: float, priority_key: Priorities) -> list[Quote]:
         """Every quote for ``task`` from its keys' servers (one each), those the policy lets the unit
         accept and that did not fail it."""
         agent = self.agent
         answers: dict[str, I40Message] = {}
         for key in task.keys:
-            request = I40Message(REQUEST, agent.address, key, new_id(), [*task.elements, timing_element(after, task.duration, priority_key)],
+            request = I40Message(REQUEST, agent.address, key, new_id(), [*task.elements, timing_element(after, task.duration, key_for(priority_key, task.id))],
                                  b.REQUESTER, b.PROVIDER, protocol=QUOTING)
             async for answer in agent.ask(key, request, self.quote_seconds):
                 answers.setdefault(answer.sender, answer)
@@ -298,12 +321,14 @@ class Planner:
 
     # The plan -----------------------------------------------------------------------------------------
 
-    async def make(self, graph: Graph, priority_key: str) -> Plan:
-        """The plan from now: the next step and the frontier, quoted, chosen, booked."""
+    async def make(self, graph: Graph, priority_key: Priorities) -> Plan:
+        """The plan from now: the next step and the frontier, quoted, chosen, booked. ``priority_key``:
+        the unit's key, or a function giving its key for a step (each booking ranked by the unit's product
+        state at that step)."""
         async with self._lock:
             return await self._make(graph, priority_key)
 
-    async def _make(self, graph: Graph, priority_key: str) -> Plan:
+    async def _make(self, graph: Graph, priority_key: Priorities) -> Plan:
         agent = self.agent
         plan = Plan()
         for attempt in range(1 + self.yields):
@@ -325,7 +350,8 @@ class Planner:
             agent.decide("next step", f"{head.task.id} at {head.quote.agent}",
                          alternatives=[self.option(t, q, now, at).summary(now) for t in graph.ready() for q in quoted.get(t.id, ())],
                          criteria=f"policy {self.policy_name} over the next {len(sequence)} steps", step=head.task.id,
-                         plan=[o.summary(now) for o in sequence], priority=priority_key, attempt=attempt)
+                         plan=[o.summary(now) for o in sequence], priority=key_for(priority_key, head.task.id),
+                         attempt=attempt)
             gave_way = False
             for position, option in enumerate(sequence):
                 slot, above = await self._book(Slot(option.task, option.quote, planned=option), position == 0, priority_key)
@@ -344,9 +370,10 @@ class Planner:
         self.plan = plan
         return plan
 
-    async def _book(self, slot: Slot, firm: bool, priority_key: str) -> tuple[Slot | None, list[Booking]]:
+    async def _book(self, slot: Slot, firm: bool, priority_key: Priorities) -> tuple[Slot | None, list[Booking]]:
         """Book ``slot`` at its planned start (keeping the same booking from the last plan); the bookings of
         units above that it overlaps."""
+        priority_key = key_for(priority_key, slot.task.id)
         start, length = slot.planned.start, slot.quote.setup + slot.quote.duration
         kept = self.booked.get(slot.task.id)
         if kept and kept[0] == slot.agent and abs(kept[1].start - start) < 1e-6 and kept[1].end >= start + length - 1e-6:
@@ -374,7 +401,7 @@ class Planner:
 
     # Bookings kept up ---------------------------------------------------------------------------------
 
-    async def renew(self, priority_key: str) -> str | None:
+    async def renew(self, priority_key: Priorities) -> str | None:
         """Renew the tentative bookings; why the plan must be made again, or None."""
         async with self._lock:
             for step, (resource, booking) in list(self.booked.items()):
@@ -386,12 +413,12 @@ class Planner:
                     return f"the booking of {step} at {resource} lapsed"
                 renewed, conflicts = found
                 self.booked[step] = (resource, renewed)
-                above = [c for c in conflicts if c.above(priority_key)]
+                above = [c for c in conflicts if c.above(key_for(priority_key, step))]
                 if above:
                     return f"{', '.join(sorted({c.agent for c in above}))} (above) booked {resource} over {step}"
         return None
 
-    async def due(self, step: str, priority_key: str) -> str | None:
+    async def due(self, step: str, priority_key: Priorities) -> str | None:
         """Just before the step's call for proposals: its booking confirmed again; why the plan must
         be made again first (a unit above booked over it), or None."""
         async with self._lock:
@@ -404,7 +431,7 @@ class Planner:
                 return f"the booking of {step} at {resource} lapsed"
             confirmed, conflicts = found
             self.booked[step] = (resource, confirmed)
-            above = [c for c in conflicts if c.above(priority_key)]
+            above = [c for c in conflicts if c.above(key_for(priority_key, step))]
             if above:
                 self.agent.decide(f"give way at {resource}", "give way", alternatives=["keep", "give way"],
                                   criteria="a unit above this one booked over its next step", step=step,

@@ -66,7 +66,7 @@ async def main_async(args) -> int:
         clock = runtime.clock
         t0 = clock.now()
         settings = Settings(renew_seconds=5.0 * args.scale, answer_seconds=max(0.2, args.scale),
-                            again_seconds=args.scale, late_seconds=2.0 * args.scale)
+                            again_seconds=args.scale, late_seconds=2.0 * args.scale, priority_rule=args.priority)
         if args.table == "lab":
             skills, poses, steps, settings = lab(args.layout, args.scale, policy=args.policy, settings=settings)
         else:
@@ -103,8 +103,11 @@ def main(argv=None) -> int:
     parser.add_argument("--units", type=int, default=6)
     parser.add_argument("--table", choices=("none", "lab"), default="none",
                         help="lab: the stations around the lab's 3 x 4 table, units travelling between them")
-    parser.add_argument("--layout", choices=("asymmetric", "symmetric"), default="asymmetric",
-                        help="on the lab's table: the second filler farther away, or as far")
+    parser.add_argument("--layout", choices=("asymmetric", "symmetric", "adjacent"), default="asymmetric",
+                        help="on the lab's table: the second filler farther away, or as far, or the fillers side by "
+                             "side with an inspector (the planned table's layout)")
+    parser.add_argument("--priority", choices=("state", "slack", "fifo"), default="state",
+                        help="units ranked by product state (filled open, open, closed), by slack, or by release")
     parser.add_argument("--policy", default="earliest-finish",
                         help="how units choose stations: earliest-finish, nearest, fastest, least-loaded, weighted")
     parser.add_argument("--wip", type=int, default=3, help="units on the line at once")

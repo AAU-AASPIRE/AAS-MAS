@@ -23,7 +23,7 @@ step that runs), stop.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import uuid
 
 from aaspire_mas import Agent, Cyclic, OneShot, Periodic
@@ -84,6 +84,9 @@ class Settings:
     travel: TravelModel | None = None     # the travel between stations (None: not counted)
     enter: Pose | None = None             # where a unit comes onto the table (the Infeed)
     exit: Pose | None = None              # where it leaves it (the Outfeed)
+    states: dict[str, str] = field(default_factory=dict)   # skill: the product state a unit is in after it
+    start_state: str | None = None        # the product state a unit starts in (planning.OPEN, ...)
+    priority_rule: str = "state"          # planning.RULES
 
 
 class RecipeProduct(Agent):
@@ -138,8 +141,35 @@ class RecipeProduct(Agent):
         for behaviour in (Work(), Renewals(self.settings.renew_seconds), Watch(), LateProposals()):
             self.add_behaviour(behaviour)
 
-    def priority(self) -> str:
-        return priority(self.clock.now(), self.graph.remaining(), self.released_at or 0.0, self.unit, self.settings.due)
+    @property
+    def state(self) -> str | None:
+        """The unit's product state: as it started, changed by each step done (``Settings.states``)."""
+        state, skills = self.settings.start_state, {s.id: s.skill for s in self.recipe}
+        for done in self.history:
+            if done.outcome == "done":
+                state = self.settings.states.get(skills.get(done.step, ""), state)
+        return state
+
+    def state_at(self, step: str) -> str | None:
+        """The product state the unit will be in when ``step`` starts: as now, changed by the steps not done
+        yet that come before it."""
+        state, by_id = self.state, {s.id: s for s in self.recipe}
+        before, todo = set(), list(by_id[step].after) if step in by_id else []
+        while todo:
+            s = todo.pop()
+            if s not in before:
+                before.add(s)
+                todo += list(by_id[s].after)
+        for s in self.recipe:                              # in the recipe's order
+            if s.id in before and s.id not in self.graph.done:
+                state = self.settings.states.get(s.skill, state)
+        return state
+
+    def priority(self, step: str | None = None) -> str:
+        """The unit's priority key (planning.priority): with its product state now, or at ``step``."""
+        state = self.state if step is None else self.state_at(step)
+        return priority(self.clock.now(), self.graph.remaining(), self.released_at or 0.0, self.unit, self.settings.due,
+                        state=state, rule=self.settings.priority_rule)
 
     def replan(self, why: str) -> None:
         """The plan is to be made again (woken if it waits)."""
@@ -164,7 +194,7 @@ class RecipeProduct(Agent):
         while not self.graph.finished and not self.quarantined:
             await self.unpaused()
             self._replan.clear()
-            plan = await self.planner.make(self.graph, self.priority())
+            plan = await self.planner.make(self.graph, self.priority)
             plans += 1
             if plan.signature() != self.signature:
                 self.signature = plan.signature()
@@ -181,7 +211,7 @@ class RecipeProduct(Agent):
             if await self._wait(head.start - head.travel) or self.paused or self.quarantined:
                 self.trace("plan", event="again", why=self.replan_why or ("paused" if self.paused else "quarantine"))
                 continue
-            if why := await self.planner.due(head.task.id, self.priority()):
+            if why := await self.planner.due(head.task.id, self.priority):
                 self.trace("plan", event="again", why=why)
                 continue
             await self.move(head.agent, head.station)
@@ -315,7 +345,7 @@ class Renewals(Periodic):
     async def run(self) -> None:
         agent: RecipeProduct = self.agent
         if agent.planner.booked:
-            why = await agent.planner.renew(agent.priority())
+            why = await agent.planner.renew(agent.priority)
             if why:
                 agent.replan(why)
 

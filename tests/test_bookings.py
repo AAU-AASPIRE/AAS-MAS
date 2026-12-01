@@ -57,6 +57,25 @@ def test_the_priority_key_ranks_least_slack_then_least_work_then_release():
     assert [json.loads(k)[-1] for k in ranked] == ["e", "a", "b", "c", "d"]
 
 
+def test_the_product_state_ranks_first_filled_open_then_open_then_closed():
+    from aaspire_mas.protocols.planning import CLOSED, FILLED_OPEN, OPEN
+    now = 0.0
+    keys = {"closed, due soon": priority(now, 1.0, 0.0, "a", due=5.0, state=CLOSED),
+            "open": priority(now, 9.0, 3.0, "b", state=OPEN),
+            "filled open, much left": priority(now, 50.0, 9.0, "c", state=FILLED_OPEN),
+            "unknown": priority(now, 2.0, 1.0, "d")}
+    ranked = [n for n, k in sorted(keys.items(), key=lambda i: json.loads(i[1]))]
+    assert ranked == ["filled open, much left", "unknown", "open", "closed, due soon"]
+    # the other rules: the state left out (slack first), or the release order only
+    slack = sorted("abc", key=lambda u: json.loads(priority(now, {"a": 1.0, "b": 9.0, "c": 50.0}[u], 0.0, u, due=60.0,
+                                                               state={"a": CLOSED, "b": OPEN, "c": FILLED_OPEN}[u],
+                                                               rule="slack")))
+    assert slack == ["c", "b", "a"]                              # least slack first: the most work left
+    fifo = sorted("abc", key=lambda u: json.loads(priority(now, 1.0, {"a": 2.0, "b": 1.0, "c": 3.0}[u], u,
+                                                              state=FILLED_OPEN if u == "c" else CLOSED, rule="fifo")))
+    assert fifo == ["b", "a", "c"]
+
+
 def test_a_quote_tells_the_start_for_a_later_arrival_from_its_busy_windows():
     from aaspire_mas.protocols.quotes import Quote
     quote = Quote("Ready", "filler", "filler", earliest=100.0, duration=8.0, busy=[(108.0, 116.0), (120.0, 128.0)],

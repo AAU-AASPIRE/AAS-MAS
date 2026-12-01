@@ -11,7 +11,12 @@ through its start-up to ready), then a batch agent that admits units up to the W
 **The lab's table** (``LAB``): the stations around the 3 × 4 flyway table (720 × 960 mm, the top
 right flyway missing) at their transfer points, as plan-planar-test.md (section 2) proposes; two filling
 stations, the second farther from the Infeed and the Stoppering (``asymmetric``) or as far (``symmetric``),
-and units that travel between them on their own shuttle (a ``TravelModel``).
+and units that travel between them on their own shuttle (a ``TravelModel``). ``adjacent``: the planned
+table's layout (planar-controller ``config/routes/lab.json``): the two fillers side by side after the
+Infeed, Stoppering and Capping on the top edge, an Inspection station on the right, the Outfeed.
+
+A vial is open until it is stoppered (``LAB_STATES``): its priority ranks a filled open vial first, then
+an open one, a closed one last (``Settings.priority_rule``, planning.py).
 
     python -m aaspire_mas.baby --units 4 --wip 3                  # in this process, in simulated time
     python -m aaspire_mas.baby --table lab --units 6 --policy nearest
@@ -27,6 +32,7 @@ from aaspire_mas.line.batch import BatchAgent
 from aaspire_mas.supervisor import PERMANENT, Child, Supervisor
 
 from aaspire_mas.protocols.modules import SimulatedModule
+from aaspire_mas.protocols.planning import CLOSED, FILLED_OPEN, OPEN
 from aaspire_mas.protocols.travel import MANHATTAN, TravelModel
 
 from .product import RecipeProduct, Settings, Step
@@ -54,10 +60,15 @@ LAB = {
     "symmetric": {"enter": (360.0, 60.0, 0.0), "exit": (600.0, 60.0, 0.0),
                   "filler-1": (60.0, 480.0, 90.0), "filler-2": (660.0, 480.0, -90.0),
                   "stopper": (360.0, 900.0, 0.0), "capper": (120.0, 900.0, 0.0)},
+    "adjacent": {"enter": (60.0, 180.0, 0.0), "exit": (660.0, 60.0, 0.0),
+                 "filler-1": (60.0, 300.0, 90.0), "filler-2": (60.0, 420.0, 90.0),
+                 "stopper": (180.0, 900.0, 0.0), "capper": (420.0, 900.0, 0.0), "inspector": (660.0, 420.0, -90.0)},
 }
 LAB_SKILLS = {"filler-1": [Skill("Fill", 8.0)], "filler-2": [Skill("Fill", 8.0)],
-              "stopper": [Skill("Stopper", 3.0)], "capper": [Skill("Cap", 3.0)]}
+              "stopper": [Skill("Stopper", 3.0)], "capper": [Skill("Cap", 3.0)], "inspector": [Skill("Inspect", 2.0)]}
 LAB_VIAL = [Step("fill", "Fill", 8.0), Step("stopper", "Stopper", 3.0, ("fill",)), Step("cap", "Cap", 3.0, ("stopper",))]
+LAB_INSPECT = Step("inspect", "Inspect", 2.0, ("cap",))      # where the layout has an inspector
+LAB_STATES = {"Fill": FILLED_OPEN, "Stopper": CLOSED}         # a vial is open from the start
 
 
 def lab(layout: str = "asymmetric", scale: float = 1.0, travel: TravelModel | None = None, policy: str = "earliest-finish",
@@ -66,11 +77,14 @@ def lab(layout: str = "asymmetric", scale: float = 1.0, travel: TravelModel | No
     settings (where they enter and leave, how they travel, their policy)."""
     poses = LAB[layout]
     skills = {name: [replace(s, duration=s.duration * scale, setup=s.setup * scale) for s in found]
-              for name, found in LAB_SKILLS.items()}
+              for name, found in LAB_SKILLS.items() if name in poses}
     travel = travel or TravelModel(MANHATTAN, speed=500.0 / scale, accel=2000.0 / scale ** 2,
                                    turn_speed=172.0 / scale)
     settings = replace(settings or Settings(), travel=travel, policy=policy, enter=poses["enter"], exit=poses["exit"])
-    return skills, {name: poses[name] for name in skills}, [replace(s, duration=s.duration * scale) for s in LAB_VIAL], settings
+    if not settings.states:
+        settings = replace(settings, states=dict(LAB_STATES), start_state=OPEN)
+    steps = LAB_VIAL + ([LAB_INSPECT] if "inspector" in poses else [])
+    return skills, {name: poses[name] for name in skills}, [replace(s, duration=s.duration * scale) for s in steps], settings
 
 
 def stations(scale: float = 1.0, faults: dict[str, int] | None = None) -> dict[str, list[Skill]]:
