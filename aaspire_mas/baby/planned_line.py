@@ -402,9 +402,9 @@ def main(argv=None) -> int:
         print(f"the shuttles at the end: {found['home']}", flush=True)
     if found.get("view") is not None:
         print(f"the log and the figures in {args.out.resolve()}", flush=True)
-        done = f"{found['complete']} of {args.units} done, makespan {found.get('makespan', 0):.1f} s"
+        done = f"{found['complete']} of {args.units} done in {found.get('makespan', 0):.1f} s"
         outcome = (f"Stopped ({found['stopped'].removesuffix(': stopped')}): {done}" if found.get("stopped")
-                   else f"Finished: {done}; the table is free (close the window to end)")
+                   else f"Finished: {done}; the table is free")
         found["view"].finish(args.out, outcome=outcome)
     return 0 if found["complete"] == args.units else 1
 
