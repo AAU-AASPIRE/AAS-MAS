@@ -327,7 +327,7 @@ def main(argv=None) -> int:
     p.add_argument("--paths", choices=("auto", "coordinator", "windowed"), default="auto",
                    help="who finds the shuttles' paths: planar's windowed space-time search, or the controller's "
                         "coordinator (LaCAM with PIBT); auto: the windowed one where the route layout is free "
-                        "(sim, sim-full), else the coordinator (lab)")
+                        "(lab, sim, sim-full), else the coordinator")
     p.add_argument("--driver", choices=("sim", "pmc"), default="sim",
                    help="sim: planar's simulated driver, in simulated time; pmc: Planar Motor's PMC, real time")
     p.add_argument("--pmc-ip", default="127.0.0.1")

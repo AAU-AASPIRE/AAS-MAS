@@ -150,8 +150,8 @@ class CoordinatedTablePort:
     """``TablePort`` that only sequences the shuttles: the agents decide who goes where and in which order
     (their bookings); the paths, collision-free, and the turns come from a planner of planar-controller's
     (``paths``): its windowed space-time search (``planar.windowed``), the default where the route layout
-    is free, or its reactive coordinator (``planar.coordinator``: LaCAM with PIBT), the default on a layout
-    of lanes only (the lab's).
+    is free (planar-controller's layouts all are), or its reactive coordinator (``planar.coordinator``:
+    LaCAM with PIBT), the default on a layout of lanes only.
 
     Each shuttle, carrying a unit, goes through the stations of its legs in order:
 

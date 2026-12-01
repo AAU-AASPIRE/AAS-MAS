@@ -128,12 +128,15 @@ def test_the_windowed_planner_finds_the_paths_on_the_full_table():
     assert planned.port.coord.plans > 3                  # routed again as it went
 
 
-def test_by_default_the_windowed_planner_where_the_layout_is_free_else_the_coordinator():
+def test_by_default_the_windowed_planner_on_a_free_layout_and_the_coordinator_when_asked():
     from aaspire_mas.baby.planar_port import CoordinatedTablePort
     from aaspire_mas.baby.planned_line import layout, routes
     from planar.coordinator import Coordinator
     from planar.sim_driver import SimDriver
     from planar.windowed import WindowedTable
-    for table, kind in (("sim-full", WindowedTable), ("sim", WindowedTable), ("lab", Coordinator)):
+    for table in ("sim-full", "sim", "lab"):
         port = CoordinatedTablePort(layout(table), routes(table), SimDriver(layout(table), {1: (0.06, 0.18, 0.0)}))
-        assert isinstance(port.coord, kind), table
+        assert isinstance(port.coord, WindowedTable), table
+    port = CoordinatedTablePort(layout("lab"), routes("lab"), SimDriver(layout("lab"), {1: (0.06, 0.18, 0.0)}),
+                                paths="coordinator")
+    assert isinstance(port.coord, Coordinator)
