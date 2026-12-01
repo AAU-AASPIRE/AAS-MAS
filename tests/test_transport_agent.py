@@ -14,7 +14,7 @@ from aaspire_mas.protocols.travel import TableTravel  # noqa: E402
 from aaspire_mas.trace import MemoryTracer  # noqa: E402
 
 
-def line_run(units=3, shuttles=3, rule="state", fail_fill=0, table="lab", paths="coordinator"):
+def line_run(units=3, shuttles=3, rule="state", fail_fill=0, table="lab", paths="auto"):
     async def main():
         async with Runtime(tracer=MemoryTracer()) as runtime:
             planned = await start_planned(table, shuttles, rule=rule, motion_options={"paths": paths})
@@ -126,3 +126,14 @@ def test_the_windowed_planner_finds_the_paths_on_the_full_table():
     assert all(u.complete for u in batch.units)
     assert planned.port.driver.collisions == []
     assert planned.port.coord.plans > 3                  # routed again as it went
+
+
+def test_by_default_the_windowed_planner_where_the_layout_is_free_else_the_coordinator():
+    from aaspire_mas.baby.planar_port import CoordinatedTablePort
+    from aaspire_mas.baby.planned_line import layout, routes
+    from planar.coordinator import Coordinator
+    from planar.sim_driver import SimDriver
+    from planar.windowed import WindowedTable
+    for table, kind in (("sim-full", WindowedTable), ("sim", WindowedTable), ("lab", Coordinator)):
+        port = CoordinatedTablePort(layout(table), routes(table), SimDriver(layout(table), {1: (0.06, 0.18, 0.0)}))
+        assert isinstance(port.coord, kind), table

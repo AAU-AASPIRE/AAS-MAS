@@ -147,10 +147,11 @@ def _Empty():
 
 
 class CoordinatedTablePort:
-    """``TablePort`` on the controller's reactive coordinator (``planar.coordinator``: LaCAM with PIBT, the
-    planner of its free mode, the one that runs the lab): the agents decide who goes where and in which
-    order (their bookings); this port only sequences the shuttles on the table, and the coordinator finds
-    every path, collision-free, and turns them.
+    """``TablePort`` that only sequences the shuttles: the agents decide who goes where and in which order
+    (their bookings); the paths, collision-free, and the turns come from a planner of planar-controller's
+    (``paths``): its windowed space-time search (``planar.windowed``), the default where the route layout
+    is free, or its reactive coordinator (``planar.coordinator``: LaCAM with PIBT), the default on a layout
+    of lanes only (the lab's).
 
     Each shuttle, carrying a unit, goes through the stations of its legs in order:
 
@@ -169,7 +170,7 @@ class CoordinatedTablePort:
     """
 
     def __init__(self, layout, route_spec, driver, end: str = "Infeed", slack: float = 1.3, slack_s: float = 1.0,
-                 speed: float = 0.5, accel: float = 2.0, paths: str = "coordinator", window_s: float = 5.0,
+                 speed: float = 0.5, accel: float = 2.0, paths: str = "auto", window_s: float = 5.0,
                  replan_s: float = 1.0):
         import threading
         from planar.coordinator import Coordinator, Pose
@@ -180,6 +181,8 @@ class CoordinatedTablePort:
         self.end = end
         self.slack, self.slack_s = slack, slack_s
         self._now = 0.0
+        if paths == "auto":                        # the windowed planner where the layout is free (it needs it)
+            paths = "windowed" if getattr(self.graph, "free", False) else "coordinator"
         if paths == "windowed":                    # space-time search with a short horizon (planar.windowed)
             from planar.planned import Timing
             from planar.windowed import WindowedTable
@@ -190,7 +193,7 @@ class CoordinatedTablePort:
             self.coord = Coordinator(driver, threading.RLock(), clock=lambda: self._now, plan_timeout=0.3,
                                      speed=speed, accel=accel)   # (the controller's defaults: 0.5 m/s, 2 m/s^2)
         else:
-            raise ValueError(f"paths: coordinator or windowed, not {paths}")
+            raise ValueError(f"paths: auto, coordinator or windowed, not {paths}")
         self.paths = paths
         self.shuttles = sorted(driver.read())
         self.t0 = 0.0

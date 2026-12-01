@@ -150,7 +150,7 @@ def measures(batch, t0: float, loaded_at: dict | None = None) -> dict:
 
 
 async def batch_run(table: str, units: int, shuttles: int, rule: str, policy: str, driver=None,
-                    paths: str = "coordinator") -> dict:
+                    paths: str = "auto") -> dict:
     async with Runtime(tracer=MemoryTracer()) as runtime:
         planned = await start_planned(table, shuttles, driver, rule, policy, motion_options={"paths": paths})
         t0 = runtime.clock.now()
@@ -247,7 +247,7 @@ STALL_S = 120.0        # a live run with no step done and no shuttle docked for 
 
 
 async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str, driver, out: Path,
-                   gif: bool = False, limit_s: float = 900.0, paths: str = "coordinator") -> dict:
+                   gif: bool = False, limit_s: float = 900.0, paths: str = "auto") -> dict:
     """The line on the agents' real clock with the table's live window (planar-controller's demo)."""
     import types
     import planar
@@ -324,9 +324,10 @@ def main(argv=None) -> int:
     p.add_argument("--shuttles", type=int, default=3)
     p.add_argument("--priority", choices=("state", "slack", "fifo"), default="state")
     p.add_argument("--policy", default="earliest-finish")
-    p.add_argument("--paths", choices=("coordinator", "windowed"), default="coordinator",
-                   help="who finds the shuttles' paths: the controller's coordinator (LaCAM with PIBT), or planar's "
-                        "windowed space-time search (experimental)")
+    p.add_argument("--paths", choices=("auto", "coordinator", "windowed"), default="auto",
+                   help="who finds the shuttles' paths: planar's windowed space-time search, or the controller's "
+                        "coordinator (LaCAM with PIBT); auto: the windowed one where the route layout is free "
+                        "(sim, sim-full), else the coordinator (lab)")
     p.add_argument("--driver", choices=("sim", "pmc"), default="sim",
                    help="sim: planar's simulated driver, in simulated time; pmc: Planar Motor's PMC, real time")
     p.add_argument("--pmc-ip", default="127.0.0.1")
