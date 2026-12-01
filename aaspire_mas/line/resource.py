@@ -44,7 +44,8 @@ from aaspire_mas.protocols import bidding as i40
 from aaspire_mas.protocols.bookings import (BOOKING, DONE as BOOKING_DONE, FAILED as BOOKING_FAILED, STARTED,
                                             BookingList, Bookings, answer as answer_booking)
 from aaspire_mas.protocols.cnp import Awards, Calls, serve_calls
-from aaspire_mas.protocols.events import RECONFIGURED, STEP_FAILED, Events
+from aaspire_mas.protocols.events import RECONFIGURED, RELOCATED, STEP_FAILED, Events
+from aaspire_mas.protocols.travel import Stationed
 from aaspire_mas.protocols.quotes import (AFTER_RECONFIGURATION, BUSY, CANNOT_DO, QUOTE, QUOTING, READY,
                                           REQUEST as REQUEST_QUOTE, UNAVAILABLE, Quote)
 
@@ -115,7 +116,7 @@ class Assessment:
         self.kind, self.offer, self.reasons, self.setup, self.planned, self.busy = kind, offer, list(reasons), setup, planned, busy
 
 
-class ResourceAgent(Agent):
+class ResourceAgent(Stationed, Agent):
     kind = "resource"
     protocols = ((i40.BIDDING, ROLE), (QUOTING, ROLE), (BOOKING, ROLE))
 
@@ -172,7 +173,7 @@ class ResourceAgent(Agent):
             await serve_calls(self, f"planning/{self.address}")
         await self.serve(f"resource/{self.address}/bookings", self._bookings)
         self.publishes(f"resource/{self.address}/state", f"events/{RECONFIGURED}/{self.address}",
-                       f"events/{STEP_FAILED}/{self.address}")
+                       f"events/{STEP_FAILED}/{self.address}", f"events/{RELOCATED}/{self.address}")
         await self.publish_state()
 
     @property
@@ -193,6 +194,7 @@ class ResourceAgent(Agent):
     async def publish_state(self) -> None:
         now = self.clock.now()
         state = {"resource": self.name, "available": self.available, "busy": self.busy, "time": now,
+                 "station": list(self.station) if self.station else None,
                  "holds": sorted(self.holds()), "bookings": [b.__dict__ for b in self.bookings.live(now)]}
         await self.runtime.transport.publish(f"resource/{self.address}/state", json.dumps(state).encode(),
                                              keep=True, history=1)

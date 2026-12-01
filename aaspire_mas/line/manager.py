@@ -210,6 +210,8 @@ class Manager:
             elif not agent.busy and not agent.reserved():   # not while a proposal waits on the old AAS
                 await agent.update_module(env)
                 changed.append(f"updated {agent.address}")
+            else:
+                self.seen.pop(shell["id"], None)          # not applied yet: tried again at the next sync
         for gone in set(self.agents) - present:
             agent = self.agents.pop(gone)
             self.seen.pop(gone, None)
@@ -219,7 +221,8 @@ class Manager:
             child = self.supervisor.children.get(agent.address)
             if child is not None and child.agent is not None:
                 self.agents[shell_id] = agent = child.agent
-            agent.station = station(placed, agent.name)  # where a shuttle hands each module the product
+            if await agent.relocate(station(placed, agent.name)):   # where a shuttle hands it the product
+                changed.append(f"{agent.address} at {agent.station}")
         for line in changed:
             print(f"agent manager: {line}", flush=True)
         return changed
