@@ -149,9 +149,10 @@ def measures(batch, t0: float, loaded_at: dict | None = None) -> dict:
             "waiting filled open max": max(x["waiting filled open"] for x in units), "flow": mean("flow")}
 
 
-async def batch_run(table: str, units: int, shuttles: int, rule: str, policy: str, driver=None) -> dict:
+async def batch_run(table: str, units: int, shuttles: int, rule: str, policy: str, driver=None,
+                    paths: str = "coordinator") -> dict:
     async with Runtime(tracer=MemoryTracer()) as runtime:
-        planned = await start_planned(table, shuttles, driver, rule, policy)
+        planned = await start_planned(table, shuttles, driver, rule, policy, motion_options={"paths": paths})
         t0 = runtime.clock.now()
         batch = await order(planned.line, units, wip=shuttles, steps=planned.steps, settings=planned.settings)
         await batch.done.wait()
@@ -246,7 +247,7 @@ STALL_S = 120.0        # a live run with no step done and no shuttle docked for 
 
 
 async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str, driver, out: Path,
-                   gif: bool = False, limit_s: float = 900.0) -> dict:
+                   gif: bool = False, limit_s: float = 900.0, paths: str = "coordinator") -> dict:
     """The line on the agents' real clock with the table's live window (planar-controller's demo)."""
     import types
     import planar
@@ -254,7 +255,8 @@ async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str
     import demo_planned as demo                     # planar-controller's live window
     async with Runtime(tracer=MemoryTracer()) as runtime:
         clock = runtime.clock
-        planned = await start_planned(table, shuttles, driver, rule, policy, threaded=True)
+        planned = await start_planned(table, shuttles, driver, rule, policy, threaded=True,
+                                      motion_options={"paths": paths})
         port = planned.port
         xids = {x: k + 1 for k, x in enumerate(port.shuttles)}
         view = demo.LiveView(port.graph, xids, types.SimpleNamespace(gif=gif))
@@ -322,6 +324,9 @@ def main(argv=None) -> int:
     p.add_argument("--shuttles", type=int, default=3)
     p.add_argument("--priority", choices=("state", "slack", "fifo"), default="state")
     p.add_argument("--policy", default="earliest-finish")
+    p.add_argument("--paths", choices=("coordinator", "windowed"), default="coordinator",
+                   help="who finds the shuttles' paths: the controller's coordinator (LaCAM with PIBT), or planar's "
+                        "windowed space-time search (experimental)")
     p.add_argument("--driver", choices=("sim", "pmc"), default="sim",
                    help="sim: planar's simulated driver, in simulated time; pmc: Planar Motor's PMC, real time")
     p.add_argument("--pmc-ip", default="127.0.0.1")
@@ -383,14 +388,16 @@ def main(argv=None) -> int:
                 time.sleep(0.2)
             if args.live:
                 found = asyncio.run(live_run(args.table, args.units, args.shuttles, args.priority, args.policy, driver,
-                                             args.out, args.gif))
+                                             args.out, args.gif, paths=args.paths))
             else:
-                found = run(batch_run(args.table, args.units, args.shuttles, args.priority, args.policy, driver))
+                found = run(batch_run(args.table, args.units, args.shuttles, args.priority, args.policy, driver,
+                                      paths=args.paths))
         finally:
             driver.close()                          # every pmclib program must (planar-controller's pmc-sim.ps1)
     else:
         args.table = "lab" if args.table == "auto" else args.table
-        found = run(batch_run(args.table, args.units, args.shuttles, args.priority, args.policy), SimClock())
+        found = run(batch_run(args.table, args.units, args.shuttles, args.priority, args.policy, paths=args.paths),
+                    SimClock())
     for u in found["units"]:
         print(f"{u['unit']:8} {u['filler']:9} open {u['open']:6.1f} s  waiting filled open {u['waiting filled open']:5.1f} s"
               f"  flow {u['flow']:6.1f} s")

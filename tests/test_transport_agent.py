@@ -14,10 +14,10 @@ from aaspire_mas.protocols.travel import TableTravel  # noqa: E402
 from aaspire_mas.trace import MemoryTracer  # noqa: E402
 
 
-def line_run(units=3, shuttles=3, rule="state", fail_fill=0):
+def line_run(units=3, shuttles=3, rule="state", fail_fill=0, table="lab", paths="coordinator"):
     async def main():
         async with Runtime(tracer=MemoryTracer()) as runtime:
-            planned = await start_planned("lab", shuttles, rule=rule)
+            planned = await start_planned(table, shuttles, rule=rule, motion_options={"paths": paths})
             if fail_fill:
                 planned.line.resources["filler-1"].skills["Fill"].fails = fail_fill
             events = await planned.line.supervisor.events.subscribe(STEP_FAILED)
@@ -119,3 +119,10 @@ def test_the_route_layout_is_the_one_made_for_the_table_the_pmc_has():
     assert routes_for(Layout(cols=3, rows=4, holes=frozenset({(2, 3)}))) == "lab"
     with pytest.raises(ValueError, match="no route layout"):
         routes_for(Layout(cols=5, rows=5))
+
+
+def test_the_windowed_planner_finds_the_paths_on_the_full_table():
+    planned, batch, t0, tracer, _ = line_run(table="sim-full", paths="windowed")
+    assert all(u.complete for u in batch.units)
+    assert planned.port.driver.collisions == []
+    assert planned.port.coord.plans > 3                  # routed again as it went

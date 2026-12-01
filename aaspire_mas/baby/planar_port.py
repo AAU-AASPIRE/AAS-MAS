@@ -169,7 +169,8 @@ class CoordinatedTablePort:
     """
 
     def __init__(self, layout, route_spec, driver, end: str = "Infeed", slack: float = 1.3, slack_s: float = 1.0,
-                 speed: float = 0.5, accel: float = 2.0):
+                 speed: float = 0.5, accel: float = 2.0, paths: str = "coordinator", window_s: float = 5.0,
+                 replan_s: float = 1.0):
         import threading
         from planar.coordinator import Coordinator, Pose
         self._Pose = Pose
@@ -179,8 +180,18 @@ class CoordinatedTablePort:
         self.end = end
         self.slack, self.slack_s = slack, slack_s
         self._now = 0.0
-        self.coord = Coordinator(driver, threading.RLock(), clock=lambda: self._now, plan_timeout=0.3,
-                                 speed=speed, accel=accel)       # (the controller's defaults: 0.5 m/s, 2 m/s^2)
+        if paths == "windowed":                    # space-time search with a short horizon (planar.windowed)
+            from planar.planned import Timing
+            from planar.windowed import WindowedTable
+            self.coord = WindowedTable(self.graph, driver, timing=Timing(speed=speed, accel=accel),
+                                       window_s=window_s, replan_s=replan_s)
+            self.coord.priority = lambda x: (self._due(x), self.priority[x], x)    # the port's own order
+        elif paths == "coordinator":
+            self.coord = Coordinator(driver, threading.RLock(), clock=lambda: self._now, plan_timeout=0.3,
+                                     speed=speed, accel=accel)   # (the controller's defaults: 0.5 m/s, 2 m/s^2)
+        else:
+            raise ValueError(f"paths: coordinator or windowed, not {paths}")
+        self.paths = paths
         self.shuttles = sorted(driver.read())
         self.t0 = 0.0
         self.events: list[tuple] = []
@@ -197,9 +208,12 @@ class CoordinatedTablePort:
         self.out: set[int] = set()             # shuttles out of service (switched off, a fault not cleared)
         self._faulted: dict[int, float] = {}   # since when a shuttle reads in a fault
         lay = self.graph.layout
-        owned = {c for p in self.graph.places.values() if p.kind != "spot" for c in p.cells}
-        self.buffers = {f"B:{c[0]},{c[1]}": tuple(v * 1.0 for v in lay.center(c))
-                        for c in sorted(lay.cells - owned)}         # name: (x, y) m
+        if getattr(self.graph, "buffers", None):    # the layout's own (free mode: every slot is a place)
+            cells = [next(iter(self.graph.places[b].cells)) for b in self.graph.buffers]
+        else:                                        # the slots of no place
+            owned = {c for p in self.graph.places.values() if p.kind != "spot" for c in p.cells}
+            cells = sorted(lay.cells - owned)
+        self.buffers = {f"B:{c[0]},{c[1]}": tuple(v * 1.0 for v in lay.center(c)) for c in cells}   # name: (x, y) m
         self.gone: set[int] = set()            # its product agent said go
         self._times = None
         self.table = self                      # what the live window reads (events, replans, log)
@@ -216,7 +230,7 @@ class CoordinatedTablePort:
             raise RuntimeError(f"the table did not connect: {error}")
         readings = self.driver.read()
         for x in self.shuttles:
-            self.at[x] = self.graph.place_at(readings[x].x, readings[x].y)
+            self.at[x] = self._where(readings[x].x, readings[x].y)
 
     def submit(self, shuttle, priority, legs, end, now):
         if shuttle in self.out:
@@ -304,7 +318,7 @@ class CoordinatedTablePort:
                 self.moving.pop(x, None)
                 self.docked.pop(x, None)
                 self.legs[x] = []
-                self.at[x] = self.graph.place_at(r.x, r.y) or self._buffer_at(r.x, r.y) or f"lost:{x}"
+                self.at[x] = self._where(r.x, r.y) or f"lost:{x}"
                 self.events.append((t, x, "out", r.detail or r.state))
                 for name, st in self.graph.stations.items():
                     if self.at[x] == st.dock:              # on a station's dock: that station blocked
@@ -418,7 +432,7 @@ class CoordinatedTablePort:
                 self.at[x] = place
             else:
                 rd = self.driver.read()[x]
-                self.at[x] = self.graph.place_at(rd.x, rd.y) or self._buffer_at(rd.x, rd.y)
+                self.at[x] = self._where(rd.x, rd.y)
                 self.retry_at[x] = self._now + 1.0        # not sent again at once
                 self.events.append((self._now, x, "fault", f"to {place}: {getattr(error, 'name', error)}"))
         error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished)
@@ -430,6 +444,11 @@ class CoordinatedTablePort:
         self.at[x] = None
         self.replans += 1
 
+    def _where(self, x, y):
+        """The place a shuttle standing here is on: a buffer by its buffer name (in free mode a buffer is a
+        slot of the graph too), else the graph's place, else None."""
+        return self._buffer_at(x, y) or self.graph.place_at(x, y)
+
     def _buffer_at(self, x, y):
         return next((b for b, (bx, by) in self.buffers.items() if abs(bx - x) < 0.002 and abs(by - y) < 0.002), None)
 
@@ -438,13 +457,16 @@ class CoordinatedTablePort:
         """Each shuttle's way ahead as the coordinator plans it now (mm), for the live window."""
         found = {}
         for x in self.shuttles:
-            agent = self.coord.agents.get(x)
-            if agent is None:
-                continue
-            pts = [self.coord.layout.center(a.to) for a in agent.actions]
-            if x in self.moving:
-                p = self.graph.places[self.moving[x]]
-                pts.append((p.x, p.y))
+            if hasattr(self.coord, "way"):
+                pts = list(self.coord.way(x))
+            else:
+                agent = self.coord.agents.get(x)
+                if agent is None:
+                    continue
+                pts = [self.coord.layout.center(a.to) for a in agent.actions]
+            if x in self.moving:                     # (a buffer is no place of the graph's: its own name)
+                to = self.moving[x]
+                pts.append(self.buffers[to] if to in self.buffers else (self.graph.places[to].x, self.graph.places[to].y))
             found[x] = [(px * 1000, py * 1000) for px, py in pts]
         return found
 
