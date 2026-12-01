@@ -1,0 +1,68 @@
+"""The transport agent (aaspire_mas.baby.transport_agent): the units negotiate their stations, the planar
+table (planar-controller's planned mode, in this process on its simulated driver) carries them, in
+simulated time. Skipped where planar-controller is not beside this repository."""
+import pytest
+
+pytest.importorskip("aaspire_mas.baby.planar_port", reason="planar-controller is not beside aaspire-mas",
+                    exc_type=ImportError)
+
+from aaspire_mas import Runtime, SimClock, run  # noqa: E402
+from aaspire_mas.baby import order  # noqa: E402
+from aaspire_mas.baby.planned_line import measures, start_planned  # noqa: E402
+from aaspire_mas.protocols.events import STEP_FAILED  # noqa: E402
+from aaspire_mas.protocols.travel import TableTravel  # noqa: E402
+from aaspire_mas.trace import MemoryTracer  # noqa: E402
+
+
+def line_run(units=3, shuttles=3, rule="state", fail_fill=0):
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            planned = await start_planned("lab", shuttles, rule=rule)
+            if fail_fill:
+                planned.line.resources["filler-1"].skills["Fill"].fails = fail_fill
+            events = await planned.line.supervisor.events.subscribe(STEP_FAILED)
+            t0 = runtime.clock.now()
+            batch = await order(planned.line, units, wip=shuttles, steps=planned.steps, settings=planned.settings)
+            await batch.done.wait()
+            failed = []
+            while (e := await events.get(0.1)) is not None:
+                failed.append(e)
+            return planned, batch, t0, runtime.tracer, failed
+    return run(main(), SimClock())
+
+
+def test_the_units_negotiate_their_stations_and_the_table_carries_them_without_a_collision():
+    planned, batch, t0, tracer, _ = line_run()
+    assert all(u.complete for u in batch.units)
+    assert planned.port.driver.collisions == []
+    for u in batch.units:
+        # each step called for only once its shuttle was docked at the station booked
+        docked = [e for e in tracer.where(agent=u.address, kind="transport") if e.get("event") == "docked"]
+        accepted = [e for e in tracer.where(agent=u.address, kind="step") if e.get("event") == "accepted"]
+        assert [e["station"] for e in docked][:len(accepted)] == [e["resource"] for e in accepted]
+        assert [d.step for d in u.history] == ["fill", "stopper", "cap", "inspect"]
+        # they cost their plans with the table's own travel times
+        assert isinstance(u.planner.travel, TableTravel) and u.planner.travel.times
+        # and the transport agent gave them the table's times
+        assert any(e.get("what") == "the table's times" for e in tracer.where(agent=u.address, kind="decision"))
+    found = measures(batch, t0, planned.transport.loaded_at)
+    assert all(x["open"] > 0 and x["waiting filled open"] >= 0 for x in found["units"])
+    # the fillers side by side: both used
+    assert {x["filler"] for x in found["units"]} == {"filler-1", "filler-2"}
+
+
+def test_a_step_failing_at_a_filler_sends_the_unit_to_the_other_filler_on_the_same_shuttle():
+    planned, batch, t0, tracer, failed = line_run(units=2, shuttles=2, fail_fill=1)
+    assert failed and all(u.complete for u in batch.units)
+    unit = next(u for u in batch.units if any(d.outcome == "failed" for d in u.history))
+    assert [(d.resource, d.outcome) for d in unit.history if d.step == "fill"] == [("filler-1", "failed"),
+                                                                                 ("filler-2", "done")]
+    assert planned.port.driver.collisions == []
+
+
+def test_a_shuttle_carries_one_unit_after_another():
+    planned, batch, t0, tracer, _ = line_run(units=4, shuttles=2)
+    assert all(u.complete for u in batch.units)
+    shuttles = [u.shuttle for u in batch.units]
+    assert len(set(shuttles)) == 2 and sorted(shuttles.count(s) for s in set(shuttles)) == [2, 2]
+    assert planned.port.driver.collisions == []

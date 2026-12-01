@@ -15,6 +15,12 @@ no bill of processes and no matching). Each round:
 4. it **accepts** and waits for the result; a resource that gives none in time is ``Suspected``; a
    step that fails is planned again without that resource (``retries`` times).
 
+**Carried by the planar table** (``Settings.transport``: its transport agent, ``transport_agent.py``): the
+unit gets a shuttle once; after each plan it hands the plan (the stations booked, its priority) to the
+transport agent and takes the table's times back; it costs its plans with the table's own travel times
+(published: ``TableTravel``); instead of travelling it waits until its shuttle is docked at the station
+(``Docked``), and after the step's result it says go (the shuttle leaves). At the end it releases the shuttle.
+
 At the end it gives its bookings back and publishes ``Released``. Restarted by its supervisor after a
 crash, it is the same unit (``previous``); a step it had accepted without a result is in question, and
 the unit goes to quarantine (D17). Orders: pause (it starts no step), resume, quarantine (after the
@@ -23,6 +29,7 @@ step that runs), stop.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 import uuid
 
@@ -36,10 +43,11 @@ from aaspire_mas.protocols.events import (DOWN, LATE, PLAN_CHANGED, RECONFIGURED
                                           SUSPECTED, Events)
 from aaspire_mas.protocols.modules import MODULE_FAULT, MODULE_STATE
 from aaspire_mas.protocols.planning import Graph, Planner, Slot, Task, priority
-from aaspire_mas.protocols.travel import Pose, TravelModel
+from aaspire_mas.protocols.travel import Pose, TableTravel, TravelModel
 from aaspire_mas.protocols.quotes import QUOTING
 
 from .resource import required
+from .transport_agent import DOCKED
 
 
 @dataclass(frozen=True)
@@ -87,6 +95,7 @@ class Settings:
     states: dict[str, str] = field(default_factory=dict)   # skill: the product state a unit is in after it
     start_state: str | None = None        # the product state a unit starts in (planning.OPEN, ...)
     priority_rule: str = "state"          # planning.RULES
+    transport: str | None = None          # the planar table's transport agent (None: the unit's own travel)
 
 
 class RecipeProduct(Agent):
@@ -108,6 +117,10 @@ class RecipeProduct(Agent):
         self.in_question: str | None = None
         self.at: Pose | None = self.settings.enter      # where the unit is on the table
         self.moves: list[Move] = []
+        self.shuttle: int | None = None                   # carried by the table: its shuttle
+        self.schedule: list[dict] = []                    # the table's times for its stations
+        self.docked_at: str | None = None                 # the station its shuttle is docked at (until go)
+        self._docked = asyncio.Event()
         self.planner = Planner(self, self.settings.horizon, self.settings.answer_seconds, policy=self.settings.policy,
                                travel=self.settings.travel, position=lambda: self.at)
         self.events = Events(self)
@@ -133,6 +146,10 @@ class RecipeProduct(Agent):
     async def prepare(self) -> None:
         if self.released_at is None:
             self.released_at = self.clock.now()
+        if self.settings.transport:                       # the table's travel times, for its plans
+            found = await self.runtime.transport.latest(f"transport/{self.settings.transport}/travel")
+            if found:
+                self.planner.travel = TableTravel.from_json(found[0].payload, self.settings.travel)
 
     async def setup(self) -> None:
         self._events = await self.events.subscribe(RECONFIGURED, RELOCATED, STEP_FAILED, DOWN, MODULE_FAULT, MODULE_STATE,
@@ -140,6 +157,9 @@ class RecipeProduct(Agent):
         self.publishes(*(f"events/{k}/{self.address}" for k in (PLAN_CHANGED, LATE, SUSPECTED, RELEASED)))
         for behaviour in (Work(), Renewals(self.settings.renew_seconds), Watch(), LateProposals()):
             self.add_behaviour(behaviour)
+        if self.settings.transport:
+            self._docks = await self.events.subscribe(DOCKED, history=False)
+            self.add_behaviour(DockWatch())
 
     @property
     def state(self) -> str | None:
@@ -191,6 +211,8 @@ class RecipeProduct(Agent):
     async def go(self) -> None:
         clock, settings = self.clock, self.settings
         plans, since = 0, clock.monotonic()
+        if settings.transport:
+            await self._get_shuttle()
         while not self.graph.finished and not self.quarantined:
             await self.unpaused()
             self._replan.clear()
@@ -202,20 +224,32 @@ class RecipeProduct(Agent):
                                           at=plan.head.agent if plan.head else "", steps=len(plan.slots),
                                           finish=plan.slots[-1].end if plan.slots else 0.0)
             head = plan.head
+            if settings.transport and head is not None:
+                await self._hand_over(plan)
             if head is None:
                 if plan.waiting and clock.monotonic() - since < settings.step_seconds and plans < settings.replans * 10:
                     await self._wait(clock.now() + settings.again_seconds)
                     continue
                 self.history.append(Done(self.graph.ready()[0].id if self.graph.ready() else "", "nobody", detail=plan.why))
                 return
-            if await self._wait(head.start - head.travel) or self.paused or self.quarantined:
-                self.trace("plan", event="again", why=self.replan_why or ("paused" if self.paused else "quarantine"))
-                continue
-            if why := await self.planner.due(head.task.id, self.priority):
-                self.trace("plan", event="again", why=why)
-                continue
-            await self.move(head.agent, head.station)
+            if settings.transport:
+                if why := await self.planner.due(head.task.id, self.priority):
+                    self.trace("plan", event="again", why=why)
+                    continue
+                if not await self._carried(head) or self.paused or self.quarantined:
+                    self.trace("plan", event="again", why=self.replan_why or ("paused" if self.paused else "quarantine"))
+                    continue
+            else:
+                if await self._wait(head.start - head.travel) or self.paused or self.quarantined:
+                    self.trace("plan", event="again", why=self.replan_why or ("paused" if self.paused else "quarantine"))
+                    continue
+                if why := await self.planner.due(head.task.id, self.priority):
+                    self.trace("plan", event="again", why=why)
+                    continue
+                await self.move(head.agent, head.station)
             done = await self.step(head)
+            if settings.transport and done is not None:
+                await self._go()
             if done is None:                               # refused: planned again
                 if plans > settings.replans:
                     self.history.append(Done(head.task.id, "nobody", head.agent, detail=f"planned {plans} times"))
@@ -306,13 +340,87 @@ class RecipeProduct(Agent):
 
     async def finish(self) -> None:
         await self.planner.release()
-        if self.complete and self.settings.exit is not None:
+        if self.settings.transport:
+            if self.docked_at is not None:                # held at a station: let it go
+                await self._go()
+            await self._ask("release", complete=self.complete)
+        elif self.complete and self.settings.exit is not None:
             await self.move("exit", self.settings.exit)
         if self.quarantined and not any(d.outcome == "quarantine" for d in self.history):
             self.history.append(Done(self.current or "", "quarantine", detail=self.quarantined))
         outcome = "done" if self.complete else "quarantine" if self.quarantined else "failed"
         await self.events.publish(RELEASED, unit=self.unit, outcome=outcome)
         self.finished.set()
+
+
+    # Carried by the planar table ----------------------------------------------------------------------
+
+    async def _ask(self, action: str, **data) -> dict:
+        """A query to the transport agent: its answer (empty if none came)."""
+        payload = json.dumps({"unit": self.unit, **data}).encode()
+        for sample in await self.runtime.transport.query(f"transport/{self.settings.transport}/{action}", payload,
+                                                         self.settings.answer_seconds * 5):
+            return json.loads(sample.payload or b"{}")
+        return {}
+
+    async def _get_shuttle(self) -> None:
+        while self.shuttle is None and self.running:
+            self.shuttle = (await self._ask("shuttle")).get("shuttle")
+            if self.shuttle is None:
+                await self.clock.sleep(self.settings.again_seconds)
+        self.trace("transport", event="shuttle", shuttle=self.shuttle)
+
+    async def _hand_over(self, plan) -> None:
+        """The plan to the transport agent: the stations booked, in order, and the unit's priority; the
+        table's times back. Held at a station it no longer goes to first: let go."""
+        if self.docked_at is not None and self.docked_at != plan.head.agent:
+            await self._go()
+        left = [t for t in self.graph.tasks if t not in self.graph.done]
+        legs = [{"step": s.task.id, "agent": s.agent, "start": s.start, "duration": s.end - s.start} for s in plan.slots]
+        found = await self._ask("plan", priority=json.loads(self.priority()), legs=legs,
+                                last=len(plan.slots) == len(left))
+        self.schedule = found.get("schedule", [])
+        now = self.clock.now()
+        booked = {s.agent: s.start for s in plan.slots}
+        self.decide("the table's times", [f"{s['station']} {s['arrive'] - now:+.1f}" for s in self.schedule],
+                    criteria="routed by the table among the other shuttles, by priority",
+                    late=[s["agent"] for s in self.schedule
+                          if s["agent"] in booked and s["arrive"] > booked[s["agent"]] + self.settings.late_seconds])
+
+    async def _carried(self, head) -> bool:
+        """Until its shuttle is docked at the head's station (True), or the plan is to be made again."""
+        while self.docked_at != head.agent:
+            self._docked.clear()
+            waiter = asyncio.ensure_future(self._docked.wait())
+            again = asyncio.ensure_future(self._replan.wait())
+            try:
+                await asyncio.wait({waiter, again}, timeout=self.settings.step_seconds,
+                                   return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                waiter.cancel()
+                again.cancel()
+            if self._replan.is_set() and self.docked_at != head.agent:
+                return False
+        self.at = head.station or self.at
+        return True
+
+    async def _go(self) -> None:
+        self.docked_at = None
+        await self._ask("go")
+
+
+class DockWatch(Cyclic):
+    """Its shuttle docked at a station (the transport agent's ``Docked``)."""
+    matches = NOTHING
+    critical = False
+
+    async def run(self) -> None:
+        agent: RecipeProduct = self.agent
+        event = await agent._docks.get()
+        if event is not None and event.data.get("unit") == agent.unit:
+            agent.docked_at = str(event.data.get("agent"))
+            agent.trace("transport", event="docked", station=agent.docked_at)
+            agent._docked.set()
 
 
 class Work(OneShot):

@@ -136,6 +136,43 @@ class TravelModel:
         return sum(leg_seconds(d, self.speed, self.accel) for d in legs) + turn + self.overhead
 
 
+@dataclass
+class TableTravel:
+    """The table's own travel times between stations, as its transport agent publishes them (from its
+    route graph: the way along the lanes, the turns): ``times`` by (from, to) pose, rounded to the mm and
+    degree. A way it did not publish (a unit not at a station) is ``fallback``'s estimate. So a unit costs its
+    plans with the table's times, without asking the table for each."""
+    times: dict = field(default_factory=dict)         # ((x, y, rz), (x, y, rz)): seconds
+    distances: dict = field(default_factory=dict)     # ((x, y, rz), (x, y, rz)): mm along the way
+    fallback: TravelModel = field(default_factory=TravelModel)
+
+    @staticmethod
+    def key(pose: Pose) -> tuple:
+        return (round(pose[0]), round(pose[1]), round(pose[2]) % 360)
+
+    @classmethod
+    def from_json(cls, text: str | bytes, fallback: TravelModel | None = None) -> "TableTravel":
+        """From the transport agent's publication: ``[{"from": [x, y, rz], "to": [...], "seconds", "mm"}]``."""
+        found = cls(fallback=fallback or TravelModel())
+        for leg in json.loads(text):
+            k = (cls.key(leg["from"]), cls.key(leg["to"]))
+            found.times[k] = float(leg["seconds"])
+            found.distances[k] = float(leg.get("mm", 0.0))
+        return found
+
+    def seconds(self, a: Pose | None, b: Pose | None) -> float:
+        if a is None or b is None:
+            return 0.0
+        k = (self.key(a), self.key(b))
+        return 0.0 if k[0] == k[1] else self.times.get(k, self.fallback.seconds(a, b))
+
+    def distance(self, a: Pose | None, b: Pose | None) -> float:
+        if a is None or b is None:
+            return 0.0
+        k = (self.key(a), self.key(b))
+        return 0.0 if k[0] == k[1] else self.distances.get(k, self.fallback.distance(a, b))
+
+
 class Stationed:
     """A resource agent at a station on the table (``station``: its transfer point, a pose; None: not on
     the table). ``relocate`` moves it: its interface and state say where it is now, and ``Relocated`` tells
