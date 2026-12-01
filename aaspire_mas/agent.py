@@ -26,6 +26,13 @@ awaiting that agent's answer.
 What an agent may do is the line's policy's (``aaspire_mas.policy``): ``permitted`` asks it, and a
 refusal is traced with the rule that refused.
 
+**Governance** (mas-framework.md, section 8): every agent serves ``control/<name>``, where people's
+orders reach it (``aaspire_mas.governance``: pause, resume, stop, and what its kind adds in
+``controls``, e.g. a resource taken out). An order names who gives it and why; one that does not is
+refused, and every order is journaled (kind ``control``) before it is carried out, so an agent never
+acts on an unjournaled order. A paused agent says so in its interface; what pausing means is its
+kind's (``await agent.unpaused()`` where its work may wait).
+
 **Starting** (``start``), in this order: the agent is registered and subscribes its inbox (a message
 sent to it meanwhile waits there); it publishes its interface with the state ``starting``; its
 start-up procedure runs (``prepare``: what must hold before it can do its work, e.g. its AAS read and
@@ -343,6 +350,7 @@ class Agent:
     version = "0.1"
     kind = "agent"
     protocols: tuple[tuple[str, str], ...] = ()        # (protocol id, role) it speaks
+    controls: tuple[str, ...] = ("pause", "resume", "stop")   # the orders it takes on control/<name>
 
     def __init__(self, address: str, runtime: runtimes.Runtime | None = None):
         self.address = check_name(address)
@@ -362,6 +370,9 @@ class Agent:
         self._publishes: list[str] = []
         self._handles: list = []                       # servers and subscriptions, closed at stop
         self._stop_asked = False
+        self.paused = False                            # by a person's order (control/<name>)
+        self._resumed = asyncio.Event()
+        self._resumed.set()
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.address}>"
@@ -395,7 +406,7 @@ class Agent:
                 "protocols": [{"protocol": p, "role": r} for p, r in self.protocols],
                 "inbox": self.runtime.transport.inbox_key(self.address),
                 "serves": list(self._serves), "subscribes": list(self._subscribes), "publishes": list(self._publishes),
-                **self.describe()}
+                "controls": list(self.controls), "paused": self.paused, **self.describe()}
 
     async def _announce(self, state: str) -> None:
         import json
@@ -441,6 +452,7 @@ class Agent:
                 raise NotReady("stopped while it started")
             self.running = True
             await self.setup()
+            await self.serve(f"control/{self.address}", self._order)
             self._token = await runtime.transport.declare_alive(self.address)
         except BaseException as e:                       # not ready, failed, or cancelled: nothing left behind
             self.running = False
@@ -623,6 +635,60 @@ class Agent:
     def unhandled(self, message: I40Message) -> None:
         """A message no conversation and no behaviour takes."""
         self.trace("lifecycle", message, event="unhandled")
+
+    # Governance ---------------------------------------------------------------------------------------
+
+    async def _order(self, request) -> bytes:
+        """A person's order on ``control/<name>``: checked, journaled, carried out; the answer says so."""
+        import json
+        try:
+            order = json.loads(request.payload or b"")
+            action, by, why = str(order["action"]), str(order.get("by") or ""), str(order.get("why") or "")
+            arguments = dict(order.get("arguments") or {})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return json.dumps({"accepted": False, "why": "not an order: {action, by, why, arguments}"}).encode()
+        refused = None
+        if not by or not why:
+            refused = "an order names who gives it (by) and why"
+        elif action not in self.controls:
+            refused = f"{self.kind} agents take {', '.join(self.controls)}, not {action!r}"
+        self.trace("control", action=action, by=by, why=why, order=str(order.get("id") or ""),
+                   accepted=refused is None, **({"refused": refused} if refused else {}),
+                   **{k: v for k, v in arguments.items() if isinstance(v, (str, int, float, bool))})
+        if refused is None:
+            try:
+                refused = await self.control(action, arguments)
+            except Exception as e:                       # noqa: BLE001 (the person is told)
+                refused = f"{type(e).__name__}: {e}"
+                self._failed(f"control {action}", e)
+        return json.dumps({"accepted": refused is None, "agent": self.address, "action": action,
+                           "paused": self.paused, "state": self.lifecycle,
+                           **({"why": refused} if refused else {})}).encode()
+
+    async def control(self, action: str, arguments: dict) -> str | None:
+        """Carry out an order (already journaled); None, or why it could not be. A kind that adds
+        orders to ``controls`` carries them out here and leaves the rest to this one."""
+        if action == "pause":
+            self.paused = True
+            self._resumed.clear()
+        elif action == "resume":
+            self.paused = False
+            self._resumed.set()
+        elif action == "stop":
+            self.spawn(self._stop_soon(), "stop")         # after the answer has gone
+            return None
+        else:
+            return f"{action!r} is not carried out by {type(self).__name__}"
+        await self._announce(self.lifecycle)
+        return None
+
+    async def _stop_soon(self) -> None:
+        await asyncio.sleep(0)
+        await asyncio.shield(asyncio.get_running_loop().create_task(self.stop()))
+
+    async def unpaused(self) -> None:
+        """Until no order holds the agent paused."""
+        await self._resumed.wait()
 
     def permitted(self, action: str, **facts) -> str | None:
         """None if the line's policy lets this agent do ``action`` (with ``facts``), else the rule that

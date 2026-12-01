@@ -286,7 +286,7 @@ def test_an_agent_is_ready_only_after_its_start_up_procedure_and_says_so_in_its_
     assert refused == "its module does not answer" and alive == ["up"] and served
     assert interfaces["down"]["state"] == "stopped" and interfaces["up"]["state"] == "ready"
     up = interfaces["up"]
-    assert (up["kind"], up["serves"], up["capabilities"], up["inbox"]) == ("resource", ["cap/Filling/up"], ["Filling"], "agent/up/inbox")
+    assert (up["kind"], up["serves"], up["capabilities"], up["inbox"]) == ("resource", ["cap/Filling/up", "control/up"], ["Filling"], "agent/up/inbox")
     assert up["protocols"] == [{"protocol": "bidding", "role": "serviceProvider"}] and after == "stopped"
     assert [e["event"] for e in tracer.where(agent="down", kind="lifecycle")] == ["starting", "not ready"]
 
@@ -307,3 +307,29 @@ def test_a_crashed_agent_tells_its_watchers():
             return told, agent.lifecycle
     told, state = run(main(), SimClock())
     assert told == [("fragile", "Work: RuntimeError: broke")] and state == "crashed"
+
+
+def test_an_agent_takes_peoples_orders_journaled_with_who_and_why():
+    from aaspire_mas.governance import order
+    import json
+
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            agent = Agent("worker")
+            await agent.start()
+            transport = runtime.transport
+            answers = [await order(transport, "worker", "pause", "operator", "a look at it"),
+                       await order(transport, "worker", "resume", "operator", ""),
+                       await order(transport, "worker", "explode", "operator", "why not")]
+            interface = json.loads((await transport.latest("agent/worker/interface"))[0].payload)
+            stopped = await order(transport, "worker", "stop", "operator", "done for today")
+            await asyncio.sleep(0.1)
+            return answers, interface, stopped, agent, runtime.tracer
+    answers, interface, stopped, agent, tracer = run(main(), SimClock())
+    assert answers[0]["accepted"] and answers[0]["paused"]
+    assert not answers[1]["accepted"] and "why" in answers[1]["why"]
+    assert not answers[2]["accepted"] and "explode" in answers[2]["why"]
+    assert interface["paused"] and "control/worker" in interface["serves"] and interface["controls"] == ["pause", "resume", "stop"]
+    assert stopped["accepted"] and not agent.running and agent.lifecycle == "stopped"
+    assert [(e["action"], e["accepted"]) for e in tracer.where(agent="worker", kind="control")] == [
+        ("pause", True), ("resume", False), ("explode", False), ("stop", True)]
