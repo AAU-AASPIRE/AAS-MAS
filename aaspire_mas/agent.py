@@ -333,6 +333,7 @@ class Conversation:
 
 
 STARTING, READY, STOPPED, CRASHED = "starting", "ready", "stopped", "crashed"
+RESERVED = frozenset({"time", "hlc", "agent", "version", "kind", "run", "seq", "prev", "hash"})   # a trace entry's own
 
 
 class Agent:
@@ -667,5 +668,7 @@ class Agent:
         if message is not None:
             entry.update(conversation=message.conversation, message_id=message.message_id,
                          in_reply_to=message.reply_to, message=message.to_dict())
-        entry.update(fields)
+        # A field never overwrites what the entry is (whose, which run, where in its chain): an event
+        # about another agent says so as ``about_agent``.
+        entry.update({f"about_{k}" if k in RESERVED else k: v for k, v in fields.items()})
         runtime.tracer.record(self._chain.link(entry))

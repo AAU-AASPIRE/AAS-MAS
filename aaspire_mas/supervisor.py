@@ -90,7 +90,7 @@ class Supervisor(Agent):
                 self.spawn(self._retry(child, child.wait), f"retry {child.name}")
             return None
         child.wait = 0.0
-        self.trace("lifecycle", event="restarted" if previous else "spawned", child=child.name, run=agent._chain.run,
+        self.trace("lifecycle", event="restarted" if previous else "spawned", child=child.name, child_run=agent._chain.run,
                    **({"previous_run": previous._chain.run} if previous else {}))
         return agent
 
