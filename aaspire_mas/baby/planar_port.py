@@ -39,6 +39,7 @@ except ImportError as e:                                       # pragma: no cove
                       "deps/planar-controller, beside aaspire-mas, or where PLANAR_CONTROLLER says") from e
 
 IDLE = (math.inf,)                    # a shuttle carrying no unit: below every unit
+OUT_AFTER_S = 3.0                     # a shuttle in a fault (not an obstacle stop) this long: out of service
 
 
 class PlannedTablePort:
@@ -167,7 +168,8 @@ class CoordinatedTablePort:
     to them. Events, as ``PlannedTable``'s: (time, shuttle, what, station).
     """
 
-    def __init__(self, layout, route_spec, driver, end: str = "Infeed", slack: float = 1.3, slack_s: float = 1.0):
+    def __init__(self, layout, route_spec, driver, end: str = "Infeed", slack: float = 1.3, slack_s: float = 1.0,
+                 speed: float = 0.5, accel: float = 2.0):
         import threading
         from planar.coordinator import Coordinator, Pose
         self._Pose = Pose
@@ -177,7 +179,8 @@ class CoordinatedTablePort:
         self.end = end
         self.slack, self.slack_s = slack, slack_s
         self._now = 0.0
-        self.coord = Coordinator(driver, threading.RLock(), clock=lambda: self._now, plan_timeout=0.3)
+        self.coord = Coordinator(driver, threading.RLock(), clock=lambda: self._now, plan_timeout=0.3,
+                                 speed=speed, accel=accel)       # (the controller's defaults: 0.5 m/s, 2 m/s^2)
         self.shuttles = sorted(driver.read())
         self.t0 = 0.0
         self.events: list[tuple] = []
@@ -188,6 +191,15 @@ class CoordinatedTablePort:
         self.moving: dict[int, str] = {}       # shuttle: the place it was sent to
         self.docked: dict[int, tuple] = {}     # shuttle: (since when, the leg) it is docked for
         self.retry_at: dict[int, float] = {}   # a move refused (a fault cleared): not sent again before
+        self.waited = {x: 0.0 for x in self.shuttles}    # s standing with stations still to go (not at one)
+        self.blocking = {x: 0.0 for x in self.shuttles}  # of it, s standing on a station's dock (others kept out)
+        self._last_t = 0.0
+        self.out: set[int] = set()             # shuttles out of service (switched off, a fault not cleared)
+        self._faulted: dict[int, float] = {}   # since when a shuttle reads in a fault
+        lay = self.graph.layout
+        owned = {c for p in self.graph.places.values() if p.kind != "spot" for c in p.cells}
+        self.buffers = {f"B:{c[0]},{c[1]}": tuple(v * 1.0 for v in lay.center(c))
+                        for c in sorted(lay.cells - owned)}         # name: (x, y) m
         self.gone: set[int] = set()            # its product agent said go
         self._times = None
         self.table = self                      # what the live window reads (events, replans, log)
@@ -196,6 +208,8 @@ class CoordinatedTablePort:
     # the port ------------------------------------------------------------------------------------------
 
     def start(self, now: float) -> None:
+        if self.coord.connected:                   # the transport agent restarted: the table goes on as it is
+            return
         self.t0 = now
         error = self.coord.connect(self.shuttles)
         if getattr(error, "value", error):
@@ -205,11 +219,15 @@ class CoordinatedTablePort:
             self.at[x] = self.graph.place_at(readings[x].x, readings[x].y)
 
     def submit(self, shuttle, priority, legs, end, now):
+        if shuttle in self.out:
+            return []
         self.priority[shuttle] = tuple(priority)
         self.legs[shuttle] = [list(leg) for leg in legs]
         return self._schedule(shuttle, now - self.t0)
 
     def reroute(self, shuttle, legs, end, now):
+        if shuttle in self.out:                    # it cannot move: it goes nowhere (a person takes it off)
+            return []
         self.legs[shuttle] = [list(leg) for leg in legs]
         if shuttle in self.docked:                 # held at a station it is not to finish at: let go
             self._leave(shuttle, now - self.t0, abandoned=True)
@@ -220,7 +238,7 @@ class CoordinatedTablePort:
         self.events.append((now - self.t0, shuttle, "go", ""))
 
     def idle(self, shuttle) -> bool:
-        if self.legs[shuttle] or shuttle in self.moving or shuttle in self.docked:
+        if shuttle in self.out or self.legs[shuttle] or shuttle in self.moving or shuttle in self.docked:
             return False
         return self.at.get(shuttle) in self._chain(self.end)
 
@@ -245,20 +263,52 @@ class CoordinatedTablePort:
     def tick(self, now: float) -> list[tuple]:
         t = self._now = now - self.t0
         seen = len(self.events)
+        dt, self._last_t = t - self._last_t, t
+        docks = {st.dock for st in self.graph.stations.values()}
+        for x in self.shuttles:
+            if self.legs[x] and x not in self.moving and x not in self.docked:
+                self.waited[x] += dt
+                if self.at.get(x) in docks:
+                    self.blocking[x] += dt
         if self.simulated:
             self.driver.advance(t)
         self.coord.tick(t)
+        self._out_of_service(t)
         for x in sorted(self.shuttles, key=lambda s: (self._due(s), self.priority[s], s)):
-            if x in self.moving:
+            if x in self.moving or x in self.out:
                 continue
             if x in self.docked:
                 self._dwell(x, t)
                 continue
             if self.legs[x]:
                 self._onwards(x, t)
+                if x not in self.moving:
+                    self._out_of_the_way(x, t)
             else:
                 self._home(x, t)
         return [((when if when is not None else t) + self.t0, x, what, d) for when, x, what, d in self.events[seen:]]
+
+    def _out_of_service(self, t):
+        """A shuttle switched off (an accident), or in a fault that stays (not an obstacle stop, which is
+        cleared): out of service, its legs dropped (its unit is told: ``out``), the others go on without it."""
+        for x, r in self.driver.read().items():
+            if x in self.out or x not in self.legs:
+                continue
+            bad = r.state == "off" or (r.state == "fault" and "OBSTACLE" not in r.detail)
+            if not bad:
+                self._faulted.pop(x, None)
+                continue
+            since = self._faulted.setdefault(x, t)
+            if r.state == "off" or t - since > OUT_AFTER_S:
+                self.out.add(x)
+                self.moving.pop(x, None)
+                self.docked.pop(x, None)
+                self.legs[x] = []
+                self.at[x] = self.graph.place_at(r.x, r.y) or self._buffer_at(r.x, r.y) or f"lost:{x}"
+                self.events.append((t, x, "out", r.detail or r.state))
+                for name, st in self.graph.stations.items():
+                    if self.at[x] == st.dock:              # on a station's dock: that station blocked
+                        self.events.append((t, x, "blocked", name))
 
     def _chain(self, station: str) -> list[str]:
         st = self.graph.stations.get(station)
@@ -280,7 +330,8 @@ class CoordinatedTablePort:
             self.coord.pin(x, True)
             self.events.append((t, x, "arrived", station))
             return
-        nexts = [s for s in self.shuttles if s not in self.docked and self.legs[s] and self.legs[s][0][1] == station]
+        nexts = [s for s in self.shuttles if s not in self.docked and s not in self.out and self.legs[s]
+                 and self.legs[s][0][1] == station]
         first = min(nexts, key=lambda s: (self._due(s), self.priority[s], s))
         if first == x and not self._taken(dock, x):
             self._send(x, dock, self.graph.stations[station].rz, t)
@@ -288,6 +339,26 @@ class CoordinatedTablePort:
         place = self._up_to(chain, here, x, first=1)    # into the queue (not the dock: not its turn)
         if place is not None:
             self._send(x, place, self.graph.stations[station].rz, t)
+
+    def _out_of_the_way(self, x, t):
+        """Waiting on a station's dock that another shuttle is to go to next: to the free buffer slot
+        nearest its own next station (no hold and wait on a station)."""
+        here = self.at.get(x)
+        station = next((n for n, st in self.graph.stations.items() if st.dock == here), None)
+        if station is None:
+            return
+        wanted = any(s != x and s not in self.docked and self.legs[s] and self.legs[s][0][1] == station
+                     for s in self.shuttles)
+        if station == self.end:
+            wanted = wanted or any(s != x and not self.legs[s] for s in self.shuttles)
+        if not wanted or not self.buffers:
+            return
+        nxt = self.graph.places[self.graph.stations[self.legs[x][0][1]].dock]
+        free = [b for b in self.buffers if not self._taken(b, x)]
+        if not free:
+            return
+        best = min(free, key=lambda b: abs(self.buffers[b][0] - nxt.x) + abs(self.buffers[b][1] - nxt.y))
+        self._send(x, best, None, t)
 
     def _dwell(self, x, t):
         since, (key, station, earliest, duration, hold) = self.docked[x]
@@ -326,7 +397,7 @@ class CoordinatedTablePort:
     def _send(self, x, place, rz_deg, t):
         if t < self.retry_at.get(x, 0.0):
             return
-        p = self.graph.places[place]
+        p = self.graph.places[place] if place in self.graph.places else _At(*self.buffers[place])
         r = self.driver.read()[x]
         if r.state == "fault":
             # Stopped by the PMC (an obstacle): the stop cleared, its fault forgotten, sent again in a second.
@@ -347,7 +418,8 @@ class CoordinatedTablePort:
                 self.at[x] = place
             else:
                 rd = self.driver.read()[x]
-                self.at[x] = self.graph.place_at(rd.x, rd.y)
+                self.at[x] = self.graph.place_at(rd.x, rd.y) or self._buffer_at(rd.x, rd.y)
+                self.retry_at[x] = self._now + 1.0        # not sent again at once
                 self.events.append((self._now, x, "fault", f"to {place}: {getattr(error, 'name', error)}"))
         error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished)
         if getattr(error, "value", error):
@@ -357,6 +429,9 @@ class CoordinatedTablePort:
             return
         self.at[x] = None
         self.replans += 1
+
+    def _buffer_at(self, x, y):
+        return next((b for b, (bx, by) in self.buffers.items() if abs(bx - x) < 0.002 and abs(by - y) < 0.002), None)
 
     @property
     def ways(self) -> dict:
@@ -387,6 +462,13 @@ class CoordinatedTablePort:
             out.append((station, arrive + self.t0, start + self.t0, start + duration + self.t0))
             when, here = start + duration, station
         return out
+
+
+class _At:
+    """A buffer slot as a place (its centre, m)."""
+
+    def __init__(self, x, y):
+        self.x, self.y = x, y
 
 
 class _NoTracks:

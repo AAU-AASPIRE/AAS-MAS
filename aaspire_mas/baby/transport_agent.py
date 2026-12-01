@@ -32,6 +32,8 @@ from aaspire_mas.agent import NOTHING
 from aaspire_mas.protocols.events import Events
 
 DOCKED = "Docked"
+SHUTTLE_FAULT = "ShuttleFault"        # a unit's shuttle is out of service: its unit cannot go on
+STATION_BLOCKED = "StationBlocked"    # a shuttle out of service stands on a station's dock: no one can dock there
 INFEED, OUTFEED = "Infeed", "Outfeed"
 
 
@@ -62,7 +64,7 @@ class TransportAgent(Agent):
     kind = "transport"
 
     def __init__(self, address: str, port: TablePort, stations: dict[str, str], load_s: float = 2.0,
-                 unload_s: float = 2.0, period: float = 0.05, threaded: bool = False, runtime=None):
+                 unload_s: float = 2.0, period: float = 0.05, threaded: bool = False, previous=None, runtime=None):
         """``stations``: resource agent -> the table's station it stands at. ``threaded``: the table on a
         thread of its own, one call at a time (on the wall clock: a plan that takes seconds must not stop
         the agents' clock; in simulated time not, its clock would run on meanwhile)."""
@@ -75,6 +77,8 @@ class TransportAgent(Agent):
         self.units: dict[str, int] = {}              # unit -> its shuttle
         self.loaded: set[str] = set()                # units through the Infeed
         self.loaded_at: dict[str, float] = {}        # when each was loaded (it left the Infeed: open from then)
+        if previous is not None:                     # restarted after a crash: what it carried, it carries still
+            self.units, self.loaded, self.loaded_at = previous.units, previous.loaded, previous.loaded_at
         self.events = Events(self)
         self.context.update(resource=address)
 
@@ -88,7 +92,8 @@ class TransportAgent(Agent):
         for action, handler in (("shuttle", self._shuttle), ("plan", self._plan), ("go", self._go),
                                 ("release", self._release)):
             await self.serve(f"transport/{self.address}/{action}", handler)
-        self.publishes(f"transport/{self.address}/travel", f"events/{DOCKED}/{self.address}")
+        self.publishes(f"transport/{self.address}/travel", f"events/{DOCKED}/{self.address}",
+                       f"events/{SHUTTLE_FAULT}/{self.address}", f"events/{STATION_BLOCKED}/{self.address}")
         await self.runtime.transport.publish(f"transport/{self.address}/travel", json.dumps(self.port.travel()).encode(),
                                              keep=True, history=1)
         self.add_behaviour(Tick(self.period))
@@ -181,6 +186,15 @@ class TransportAgent(Agent):
                     self.loaded.add(unit)
                     self.loaded_at.setdefault(unit, when)
                 self.trace("table", event="left", shuttle=shuttle, station=station, unit=unit)
+            elif what == "blocked":
+                self.trace("table", event="blocked", shuttle=shuttle, station=station)
+                if station in self.agents:
+                    await self.events.publish(STATION_BLOCKED, agent=self.agents[station], station=station,
+                                              shuttle=shuttle)
+            elif what == "out":
+                self.trace("table", event="out", shuttle=shuttle, detail=str(station), unit=unit)
+                if unit is not None:
+                    await self.events.publish(SHUTTLE_FAULT, unit=unit, shuttle=shuttle, detail=str(station))
             elif what in ("late", "planned", "unplanned", "fault", "refused", "abandoned"):
                 self.trace("table", event=what, shuttle=shuttle, detail=str(station), unit=unit)
 

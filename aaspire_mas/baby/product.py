@@ -47,7 +47,7 @@ from aaspire_mas.protocols.travel import Pose, TableTravel, TravelModel
 from aaspire_mas.protocols.quotes import QUOTING
 
 from .resource import required
-from .transport_agent import DOCKED
+from .transport_agent import DOCKED, SHUTTLE_FAULT, STATION_BLOCKED
 
 
 @dataclass(frozen=True)
@@ -158,8 +158,11 @@ class RecipeProduct(Agent):
         for behaviour in (Work(), Renewals(self.settings.renew_seconds), Watch(), LateProposals()):
             self.add_behaviour(behaviour)
         if self.settings.transport:
-            self._docks = await self.events.subscribe(DOCKED, history=False)
+            self._docks = await self.events.subscribe(DOCKED, SHUTTLE_FAULT, history=False)
+            # a station blocked before this unit started counts too (the events' history)
+            self._blocks = await self.events.subscribe(STATION_BLOCKED, history=True)
             self.add_behaviour(DockWatch())
+            self.add_behaviour(BlockWatch())
 
     @property
     def state(self) -> str | None:
@@ -417,9 +420,37 @@ class DockWatch(Cyclic):
     async def run(self) -> None:
         agent: RecipeProduct = self.agent
         event = await agent._docks.get()
+        if event is not None and event.kind == SHUTTLE_FAULT and event.data.get("unit") == agent.unit:
+            # Its vial is on a shuttle that cannot move: it goes no further (a person takes it off).
+            agent.quarantined = f"its shuttle {event.data.get('shuttle')} is out of service ({event.data.get('detail')})"
+            agent.decide("quarantine", "quarantine", alternatives=["wait", "quarantine"],
+                         criteria="its shuttle cannot move", shuttle=event.data.get("shuttle"))
+            agent.replan("its shuttle is out of service")
+            agent._docked.set()
+            return
         if event is not None and event.data.get("unit") == agent.unit:
             agent.docked_at = str(event.data.get("agent"))
             agent.trace("transport", event="docked", station=agent.docked_at)
+            agent._docked.set()
+
+
+class BlockWatch(Cyclic):
+    """A station blocked (a shuttle out of service on its dock: the transport agent's ``StationBlocked``):
+    planned without it from now on."""
+    matches = NOTHING
+    critical = False
+
+    async def run(self) -> None:
+        agent: RecipeProduct = self.agent
+        event = await agent._blocks.get()
+        if event is None:
+            return
+        blocked = str(event.data.get("agent"))
+        for step in agent.graph.tasks:
+            if step not in agent.graph.done:
+                agent.planner.left_out.setdefault(step, set()).add(blocked)
+        if blocked in {resource for _, resource, _ in agent.planner.bookings}:
+            agent.replan(f"{blocked} is blocked (a shuttle out of service on its dock)")
             agent._docked.set()
 
 

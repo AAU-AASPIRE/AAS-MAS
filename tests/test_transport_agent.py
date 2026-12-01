@@ -66,3 +66,46 @@ def test_a_shuttle_carries_one_unit_after_another():
     shuttles = [u.shuttle for u in batch.units]
     assert len(set(shuttles)) == 2 and sorted(shuttles.count(s) for s in set(shuttles)) == [2, 2]
     assert planned.port.driver.collisions == []
+
+
+def test_a_shuttle_out_of_service_puts_its_unit_in_quarantine_and_the_rest_go_on_without_it():
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            planned = await start_planned("lab", 3)
+            batch = await order(planned.line, 5, wip=3, steps=planned.steps, settings=planned.settings)
+            await runtime.clock.sleep(12.0)                         # under way: one shuttle hits something
+            victim = next(u for u in batch.units if u.shuttle is not None and not u.complete)
+            planned.port.driver.accident(victim.shuttle)
+            await batch.done.wait()
+            return planned, batch, victim
+    planned, batch, victim = run(main(), SimClock())
+    assert victim.quarantined and "out of service" in victim.quarantined and not victim.complete
+    others = [u for u in batch.units if u is not victim]
+    assert all(u.complete for u in others) and len(others) == 4
+    assert all(u.shuttle != victim.shuttle for u in others if u.released_at > victim.released_at)
+    assert victim.shuttle in planned.port.out and planned.port.driver.collisions == []
+
+
+def test_the_transport_agent_restarted_after_a_crash_carries_on_with_what_it_carried():
+    from aaspire_mas import OneShot
+
+    class Crash(OneShot):
+        async def run(self):
+            raise RuntimeError("a crash (the test's)")
+
+    async def main():
+        async with Runtime(tracer=MemoryTracer()) as runtime:
+            planned = await start_planned("lab", 3)
+            batch = await order(planned.line, 4, wip=3, steps=planned.steps, settings=planned.settings)
+            await runtime.clock.sleep(15.0)
+            carrying = dict(planned.transport.units)
+            planned.transport.add_behaviour(Crash())
+            await runtime.clock.sleep(10.0)                     # restarted by its supervisor (after its back-off)
+            again = planned.line.supervisor.children["transport"].agent
+            running, kept = again.running, dict(again.units)
+            await batch.done.wait()
+            return planned, batch, carrying, again, running, kept
+    planned, batch, carrying, again, running, kept = run(main(), SimClock())
+    assert carrying and again is not planned.transport and running
+    assert all(kept.get(u) == s for u, s in carrying.items() if u in kept) and kept     # the same shuttles
+    assert all(u.complete for u in batch.units) and planned.port.driver.collisions == []

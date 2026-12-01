@@ -77,7 +77,7 @@ class Planned:
 
 async def start_planned(table: str = "lab", shuttles: int = 3, driver=None, rule: str = "state",
                         policy: str = "earliest-finish", settings: Settings | None = None,
-                        threaded: bool = False, motion: str = "coordinated") -> Planned:
+                        threaded: bool = False, motion: str = "coordinated", motion_options: dict | None = None) -> Planned:
     """The line on the table: resource agents at the stations, the transport agent on the table (``driver``:
     planar's simulated one by default, the shuttles in the Infeed's queue)."""
     from .planar_port import CoordinatedTablePort, PlannedTablePort
@@ -90,11 +90,13 @@ async def start_planned(table: str = "lab", shuttles: int = 3, driver=None, rule
         driver = SimDriver(layout(table), {k + 1: (p[0] / 1000, p[1] / 1000, 0.0) for k, p in enumerate(places[:shuttles])})
     # coordinated: the controller's own planner finds the paths, the port only sequences (the default);
     # timed: the table plans every path in space and time (planar.planned; gets stuck: see the design log)
-    port = (CoordinatedTablePort if motion == "coordinated" else PlannedTablePort)(layout(table), spec, driver)
+    port = (CoordinatedTablePort(layout(table), spec, driver, **(motion_options or {})) if motion == "coordinated"
+            else PlannedTablePort(layout(table), spec, driver))
     agents = {a: s for a, s in AGENTS.items() if s in at}
     line = await start(resources={a: LAB_SKILLS[a] for a in agents}, stations={a: at[s] for a, s in agents.items()})
     transport = await line.supervisor.supervise(Child("transport", lambda previous: TransportAgent("transport", port, agents,
-                                                                                         threaded=threaded),
+                                                                                         threaded=threaded,
+                                                                                         previous=previous),
                                                       PERMANENT))
     steps = LAB_VIAL + ([LAB_INSPECT] if "inspector" in agents else [])
     settings = replace(settings or Settings(), transport="transport", policy=policy, priority_rule=rule,
