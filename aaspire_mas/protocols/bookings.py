@@ -78,6 +78,15 @@ class Booking:
                    float(v.get("expires") or 0.0), str(v.get("priority") or ""))
 
 
+def fit(windows, duration: float, after: float) -> float:
+    """The first start at or after ``after`` where ``duration`` fits between busy ``windows`` ((start, end))."""
+    start = after
+    for begin, end in sorted(windows):
+        if begin < start + duration and start < end:
+            start = max(start, end)
+    return start
+
+
 def priority_of(text: str) -> list:
     try:
         found = json.loads(text) if text else []
@@ -110,18 +119,22 @@ class BookingList:
     def conflicts(self, start: float, end: float, now: float, unit: str = "") -> list[Booking]:
         return [b for b in self.live(now) if b.unit != unit and b.overlaps(start, end)]
 
-    def earliest(self, duration: float, after: float, now: float, unit: str = "", priority: str | None = None) -> float:
-        """The first start at or after ``after`` where ``duration`` fits between the others' bookings
-        (with ``priority``: those a unit of that priority plans around, see the module's description)."""
-        start = max(after, now)
+    def blocking(self, now: float, unit: str = "", priority: str | None = None) -> list[Booking]:
+        """The others' bookings ``unit`` plans around (with ``priority``: not those of units below it
+        that are not due yet, see the module's description), by start."""
+        found = []
         for booking in self.live(now):
             if booking.unit == unit:
                 continue
             if priority is not None and booking.state != STARTED and booking.start > now and not booking.above(priority):
                 continue                                 # not due yet: gives way to this unit
-            if booking.overlaps(start, start + duration):
-                start = max(start, booking.end)
-        return start
+            found.append(booking)
+        return found
+
+    def earliest(self, duration: float, after: float, now: float, unit: str = "", priority: str | None = None) -> float:
+        """The first start at or after ``after`` where ``duration`` fits between the bookings ``unit``
+        plans around (``blocking``)."""
+        return fit([(b.start, b.end) for b in self.blocking(now, unit, priority)], duration, max(after, now))
 
     def book(self, unit: str, agent: str, step: str, start: float, duration: float, now: float,
              tentative: bool = True, priority: str = "") -> tuple[Booking, list[Booking]]:

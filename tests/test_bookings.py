@@ -55,3 +55,13 @@ def test_the_priority_key_ranks_least_slack_then_least_work_then_release():
     critical = priority(now, remaining=50.0, released=9.0, unit="e", hold_critical=True)
     ranked = sorted([no_due, due_soon, less_work, more_work, critical], key=json.loads)
     assert [json.loads(k)[-1] for k in ranked] == ["e", "a", "b", "c", "d"]
+
+
+def test_a_quote_tells_the_start_for_a_later_arrival_from_its_busy_windows():
+    from aaspire_mas.protocols.quotes import Quote
+    quote = Quote("Ready", "filler", "filler", earliest=100.0, duration=8.0, busy=[(108.0, 116.0), (120.0, 128.0)],
+                  station=(60.0, 600.0, 90.0))
+    again = Quote.from_element(quote.element())
+    assert again.busy == quote.busy and again.station == quote.station
+    assert again.start(90.0) == 100.0 and again.start(101.0) == 128.0 and again.start(130.0) == 130.0
+    assert Quote("Ready", earliest=100.0, duration=8.0).start(105.0) == 105.0       # no windows: the arrival

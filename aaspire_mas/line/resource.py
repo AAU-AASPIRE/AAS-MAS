@@ -329,6 +329,7 @@ class ResourceAgent(Agent):
         if found.offer is not None:
             quote.skill, quote.arguments, quote.station = found.offer.skill, dict(found.offer.arguments), found.offer.station
             quote.duration, quote.setup = duration, found.setup
+            quote.busy = [(b.start, b.end) for b in self.bookings.blocking(now, request.sender)]
             quote.earliest = self.bookings.earliest(found.setup + duration, after, now, unit=request.sender)
             if self.busy or quote.earliest > max(after, now):
                 quote.kind = BUSY if found.kind == READY else found.kind
