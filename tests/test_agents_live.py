@@ -102,3 +102,38 @@ def test_the_filling_modules_agent_creates_bottom_up_filling_for_a_syringe(filli
     assert any(line.startswith("reconfigured for BottomUpFilling: create BottomUpFilling") for line in agent.log), agent.log
     skill = at(next(s for s in agent.module["submodels"] if s["idShort"] == "Skills"), "BottomUpFilling")
     assert at(skill, "Deployment")["value"] == "Built"
+
+
+def test_the_filling_modules_agent_brings_its_module_to_execute_and_broadcasts_an_abort(filling):
+    """Over OPC UA (modlink): the agent's start-up brings the module from wherever FORTE starts it to
+    Execute; another session aborts it, and the agent publishes ModuleFault and quotes Unavailable; a
+    person's recover order brings it back."""
+    from modlink import Module
+    from aaspire_mas.governance import order as give
+    from aaspire_mas.protocols.modules import ABORTED, EXECUTE, MODULE_FAULT
+
+    module, components, _ = filling
+
+    async def main():
+        async with Runtime() as runtime:
+            agent = ResourceAgent("fillingmoduleaas", module, lambda env: OpcUaExecutor(env, components))
+            events = await agent.events.subscribe(MODULE_FAULT)
+            await agent.start()
+            started = agent.module_state
+            executor = agent.executor
+            async with executor.resource.connect() as link:            # another session: an abort
+                await link.wait_connected(10)
+                other = Module(link, executor.resource.root, session="test", resource=executor.resource)
+                await other.occupy()
+                await other.command("Abort")
+                await other.wait_state(ABORTED, timeout=30)
+                await other.release(check=False)
+            fault = await events.get(30)
+            unavailable = not agent.module_ok
+            recovered = await give(runtime.transport, "fillingmoduleaas", "recover", "test", "aborted by the test", seconds=120)
+            await events.close()
+            await agent.stop()
+            return started, fault, unavailable, recovered, agent.module_state
+    started, fault, unavailable, recovered, after = run(main())
+    assert started == EXECUTE and fault is not None and fault.data["state"] in ("Aborting", "Aborted")
+    assert unavailable and recovered["accepted"] and after == EXECUTE

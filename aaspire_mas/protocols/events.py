@@ -11,6 +11,8 @@ is passed over (events can come out of order after a recovery).
 | ``Up`` / ``Down`` | supervisor (liveliness, the agent's interface) | an agent came, or went without stopping |
 | ``Reconfigured`` | resource agent | a skill was created or changed: quotes change |
 | ``Relocated`` | resource agent | it was put somewhere else on the table (its station): travel changes |
+| ``ModuleState`` | resource agent | its module's PackML state changed (``aaspire_mas.protocols.modules``) |
+| ``ModuleFault`` | resource agent | its module did not reach Execute at start-up, or left it (Aborted, Stopped, out of reach) |
 | ``StepFailed`` | resource agent | a step failed (the error) |
 | ``Late`` | product agent | its unit is behind its plan |
 | ``PlanChanged``, ``Released`` | product agent | conflict sets change; the unit left the line |

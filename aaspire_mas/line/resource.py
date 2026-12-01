@@ -1,8 +1,9 @@
 """A resource agent: one per module (and per shuttle). It answers for its module: quotes, proposals,
 bookings, and the steps it wins, creating a skill its module lacks when that is what it takes.
 
-**Start-up** (``prepare``): its AAS must be a module's; its executor is made; its capability keys come
-from the vocabulary's taxonomy (``cap/Filling/BottomUpFilling/<agent>``: a query for
+**Start-up** (``prepare``): its AAS must be a module's; its executor is made; its module is brought to
+Execute (``aaspire_mas.protocols.modules``: if it does not get there, ``ModuleFault`` is broadcast and the
+agent is not ready, its supervisor tries again); its capability keys come from the vocabulary's taxonomy (``cap/Filling/BottomUpFilling/<agent>``: a query for
 ``cap/**/Filling/**`` reaches it). **Ready** (``setup``): it serves its keys (calls for proposals and
 quote requests as queries), ``planning/<agent>`` when it can plan skills, and its booking list; it
 takes calls, decisions and bookings in its inbox; it publishes its state.
@@ -45,6 +46,9 @@ from aaspire_mas.protocols.bookings import (BOOKING, DONE as BOOKING_DONE, FAILE
                                             BookingList, Bookings, answer as answer_booking)
 from aaspire_mas.protocols.cnp import Awards, Calls, serve_calls
 from aaspire_mas.protocols.events import RECONFIGURED, RELOCATED, STEP_FAILED, Events
+from aaspire_mas.governance import PUT_BACK, TAKE_OUT
+from aaspire_mas.protocols.modules import (MODULE_FAULT, MODULE_STATE, RECOVER, ModuleWatch, Moduled, SimulatedModule,
+                                           name as state_name)
 from aaspire_mas.protocols.travel import Stationed
 from aaspire_mas.protocols.quotes import (AFTER_RECONFIGURATION, BUSY, CANNOT_DO, QUOTE, QUOTING, READY,
                                           REQUEST as REQUEST_QUOTE, UNAVAILABLE, Quote)
@@ -116,9 +120,10 @@ class Assessment:
         self.kind, self.offer, self.reasons, self.setup, self.planned, self.busy = kind, offer, list(reasons), setup, planned, busy
 
 
-class ResourceAgent(Stationed, Agent):
+class ResourceAgent(Moduled, Stationed, Agent):
     kind = "resource"
     protocols = ((i40.BIDDING, ROLE), (QUOTING, ROLE), (BOOKING, ROLE))
+    controls = Agent.controls + (TAKE_OUT, PUT_BACK, RECOVER)
 
     def __init__(self, address: str, module: dict, executor_for: Callable[[dict], Executor],
                  server: str | None = None, management_host: str | None = None,
@@ -162,10 +167,29 @@ class ResourceAgent(Stationed, Agent):
         except Exception as e:                           # noqa: BLE001 (it runs, its module cannot be used)
             self.available = False
             self.note(f"no executor: {type(e).__name__}: {e}")
+        self._port = self.executor if self.executor is not None and hasattr(self.executor, "bring_up") else None
+        self.publishes(f"events/{MODULE_STATE}/{self.address}", f"events/{MODULE_FAULT}/{self.address}")
+        await self.start_module()
         self.keys = capability_keys(self.module, self.address)
 
+    def module_port(self):
+        return getattr(self, "_port", None)
+
+    @property
+    def executor(self) -> Executor | None:
+        return self.__dict__.get("_executor")
+
+    @executor.setter
+    def executor(self, new: Executor | None) -> None:
+        # One module: a new executor for it (after a reconfiguration, a changed AAS) shares the simulated
+        # module's state the agent brought up and watches (a real module's state is the module's own).
+        port = getattr(self, "_port", None)
+        if new is not None and isinstance(getattr(new, "module", None), SimulatedModule)                 and isinstance(getattr(port, "module", None), SimulatedModule):
+            new.module = port.module
+        self.__dict__["_executor"] = new
+
     async def setup(self) -> None:
-        for behaviour in (Calls(), Awards(), Bookings()):
+        for behaviour in (Calls(), Awards(), Bookings(), ModuleWatch()):
             self.add_behaviour(behaviour)
         for key in self.keys:
             await serve_calls(self, key)
@@ -194,6 +218,7 @@ class ResourceAgent(Stationed, Agent):
     async def publish_state(self) -> None:
         now = self.clock.now()
         state = {"resource": self.name, "available": self.available, "busy": self.busy, "time": now,
+                 "module": state_name(self.module_state) if self.module_port() else None,
                  "station": list(self.station) if self.station else None,
                  "holds": sorted(self.holds()), "bookings": [b.__dict__ for b in self.bookings.live(now)]}
         await self.runtime.transport.publish(f"resource/{self.address}/state", json.dumps(state).encode(),
@@ -231,8 +256,10 @@ class ResourceAgent(Stationed, Agent):
     # What it can do -----------------------------------------------------------------------------------
 
     async def assess(self, required: dict, product: str, given: dict) -> Assessment:
-        if not self.available:
-            return Assessment(UNAVAILABLE, reasons=[f"{self.name} is unavailable"])
+        if not self.available or self.paused:
+            return Assessment(UNAVAILABLE, reasons=[f"{self.name} is {'paused' if self.paused else 'unavailable'}"])
+        if not self.module_ok:
+            return Assessment(UNAVAILABLE, reasons=[f"{self.name}'s module is {state_name(self.module_state)}"])
         found = offer(self.module, required, self.state(product, given), frozenset({OCCUPANCY}))
         if isinstance(found, Offer):
             found.station = self.station
@@ -419,6 +446,17 @@ class ResourceAgent(Stationed, Agent):
                 if key not in self._serves:
                     await serve_calls(self, key)
             await self._announce("ready")
+
+    async def control(self, action: str, arguments: dict) -> str | None:
+        if action in (TAKE_OUT, PUT_BACK):
+            self.available = action == PUT_BACK
+        elif action == RECOVER:
+            return await self.recover()
+        else:
+            return await super().control(action, arguments)
+        await self._announce(self.lifecycle)
+        await self.publish_state()
+        return None
 
     async def reconfigure(self, skill: str) -> list[str]:
         """Create on the module what its AAS describes and its program lacks (``skill`` among it), and

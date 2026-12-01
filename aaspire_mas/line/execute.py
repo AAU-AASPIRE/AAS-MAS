@@ -13,7 +13,10 @@ run it.
     OPC UA methods by the DMP, the module's and the skill's state read from the time series the DMP
     writes (InfluxDB): one way in for every client, every call in the module's log, slower;
   - ``SimulatedExecutor``: no module, the time a skill takes on the clock (tests, a demo without
-    hardware, the simulation).
+    hardware, the simulation), and a simulated PackML state (``SimulatedModule``).
+
+Each also gives its agent the module's state (``aaspire_mas.protocols.modules.ModulePort``):
+``bring_up`` (to Execute, in the agent's start-up and on a ``recover`` order) and ``watch`` (each change).
 
 ``simulated_reconfigure`` stands in for a reconfiguration with no module: the described skills are
 marked built in the agent's AAS.
@@ -34,6 +37,7 @@ import urllib.request
 from pathlib import Path
 
 from aaspire_mas import clock
+from aaspire_mas.protocols.modules import EXECUTE as MODULE_EXECUTE, UNREACHABLE, ModuleError, SimulatedModule
 
 from .aas import Offer
 
@@ -108,11 +112,21 @@ class SimulatedExecutor(Executor):
     """No module: a skill takes ``seconds``; ``fail`` names skills that fail; ``results`` what a skill
     reports, by its name (its outputs by name, e.g. an inspection's {"TopPassed": True})."""
 
-    def __init__(self, seconds: float = 0.2, fail: tuple[str, ...] = (), results: dict[str, dict] | None = None):
+    def __init__(self, seconds: float = 0.2, fail: tuple[str, ...] = (), results: dict[str, dict] | None = None,
+                 module: SimulatedModule | None = None):
         self.seconds, self.fail, self.ran = seconds, fail, []
         self.results = results or {}
+        self.module = module or SimulatedModule(seconds=0.05)
+
+    async def bring_up(self, session: str, timeout: float) -> int:
+        return await self.module.bring_up(session, timeout)
+
+    def watch(self):
+        return self.module.watch()
 
     async def run(self, offer: Offer, session: str) -> Result:
+        if self.module.state != MODULE_EXECUTE:
+            raise Failed(f"the module is not in Execute ({self.module.state})")
         await clock.current().sleep(self.seconds)
         self.ran.append((offer.skill, dict(offer.arguments)))
         if offer.skill in self.fail:
@@ -136,6 +150,43 @@ class OpcUaExecutor(Executor):
     def host(self) -> str:
         return urllib.parse.urlsplit(self.resource.endpoint).hostname
 
+    async def bring_up(self, session: str, timeout: float) -> int:
+        """Occupy the module, bring it to Execute (Clear, Reset, Start as it needs), release it."""
+        from modlink import Module
+        async with self.resource.connect() as link:
+            if not await link.wait_connected(10):
+                raise ModuleError(f"{self.resource.endpoint} does not answer", UNREACHABLE)
+            module = Module(link, self.resource.root, session=session, resource=self.resource)
+            answer = await module.occupy(check=False)
+            if not answer.accepted:
+                raise ModuleError(f"occupied by another session (ErrorID {answer.error_id})", module.state)
+            try:
+                await module.bring_to_execute(timeout)
+            except (RuntimeError, asyncio.TimeoutError) as e:
+                raise ModuleError(str(e) or "it did not reach Execute", module.state) from e
+            finally:
+                await module.release(check=False)
+            return module.state
+
+    async def watch(self):
+        """The module's state now and each change; Unreachable while its server is gone."""
+        from modlink.codes import as_int
+        from modlink.module import Paths
+        path = Paths(self.resource).module_state()
+        async with self.resource.connect() as link:
+            if not await link.wait_connected(10):
+                yield UNREACHABLE, f"{self.resource.endpoint} does not answer"
+            else:
+                yield as_int(link.value(self.resource.root, path)), "connected"
+            async for change in link.changes(self.resource.root):
+                if not change.path:
+                    if not change.connected:
+                        yield UNREACHABLE, f"{self.resource.endpoint}: the connection was lost"
+                    else:
+                        yield as_int(link.value(self.resource.root, path)), "connected again"
+                elif change.path == path:
+                    yield as_int(change.value), ""
+
     async def run(self, offer: Offer, session: str) -> Result:
         from modlink import Module
         skill = self.resource.skills.get(offer.skill)
@@ -157,7 +208,7 @@ class OpcUaExecutor(Executor):
 
 
 # The PackML module states and the skill states the module rules number (modgen.library).
-IDLE, EXECUTE = 4, 6
+STOPPED, IDLE, EXECUTE, ABORTED_MODULE = 2, 4, 6, 9
 SUCCEEDED, FAILED, ABORTED = 3, 4, 5
 SECRETS = Path(__file__).resolve().parents[3] / "deploy" / "aas" / ".env"
 
@@ -239,22 +290,67 @@ class DmpExecutor(Executor):
             time.sleep(self.poll)
         raise Failed(f"{self.asset}: {field_} did not reach the state wanted in {self.timeout:.0f} s")
 
-    def _run(self, offer: Offer, session: str) -> Result:
-        def accepted(answer: dict) -> bool:
-            return str(answer.get("Accepted")).lower() == "true"
+    def state(self) -> int | None:
+        """The module's state as the DMP last wrote it."""
+        module = self.rows("state_module", datetime.now(timezone.utc) - timedelta(hours=1), "PackMLState")
+        return int(module[-1]["value"]) if module else None
+
+    def _to_execute(self, session: str) -> None:
         since = datetime.now(timezone.utc) - timedelta(seconds=2)
+        state = self.state()
+        if state != EXECUTE:
+            if state == ABORTED_MODULE:
+                self.invoke("Clear.Start.Start", Session=session)
+                self.wait("state_module", "PackMLState", lambda v: v == STOPPED, since)
+                state = STOPPED
+            if state != IDLE:
+                self.invoke("Reset.Start.Start", Session=session)
+                self.wait("state_module", "PackMLState", lambda v: v == IDLE, since)
+            self.invoke("Start.Start.Start", Session=session)
+            self.wait("state_module", "PackMLState", lambda v: v == EXECUTE, since)
+
+    @staticmethod
+    def _accepted(answer: dict) -> bool:
+        return str(answer.get("Accepted")).lower() == "true"
+
+    def _bring_up(self, session: str) -> int:
+        try:
+            answer = self.invoke("Occupy.Start.Start", Session=session)
+        except OSError as e:
+            raise ModuleError(f"the AAS server or the DMP does not answer: {e}", UNREACHABLE) from e
+        if not self._accepted(answer):
+            raise ModuleError(f"occupied by another session (ErrorID {answer.get('ErrorID')})", self.state())
+        try:
+            self._to_execute(session)
+        except Failed as e:
+            raise ModuleError(str(e), self.state()) from e
+        finally:
+            self.invoke("Release.Start.Start", Session=session)
+        return EXECUTE
+
+    async def bring_up(self, session: str, timeout: float) -> int:
+        return await asyncio.to_thread(self._bring_up, session)
+
+    async def watch(self):
+        """The module's state from the DMP's series, polled; Unreachable while it cannot be read."""
+        last = object()
+        while True:
+            try:
+                state, why = await asyncio.to_thread(self.state), ""
+            except OSError as e:
+                state, why = UNREACHABLE, f"its state cannot be read: {e}"
+            if state is not None and state != last:
+                last = state
+                yield state, why
+            await clock.current().sleep(max(self.poll, 1.0))
+
+    def _run(self, offer: Offer, session: str) -> Result:
+        accepted = self._accepted
         answer = self.invoke("Occupy.Start.Start", Session=session)
         if not accepted(answer):
             raise Failed(f"{self.asset} was not occupied (ErrorID {answer.get('ErrorID')})")
         try:
-            module = self.rows("state_module", datetime.now(timezone.utc) - timedelta(hours=1), "PackMLState")
-            state = module[-1]["value"] if module else None
-            if state != EXECUTE:
-                if state != IDLE:
-                    self.invoke("Reset.Start.Start", Session=session)
-                    self.wait("state_module", "PackMLState", lambda v: v == IDLE, since)
-                self.invoke("Start.Start.Start", Session=session)
-                self.wait("state_module", "PackMLState", lambda v: v == EXECUTE, since)
+            self._to_execute(session)
             started = datetime.now(timezone.utc) - timedelta(seconds=1)
             answer = self.invoke(f"{offer.skill}.Start.Start", Session=session, **offer.arguments)
             if not accepted(answer):
