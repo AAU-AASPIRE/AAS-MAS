@@ -116,7 +116,7 @@ def test_the_route_layout_is_the_one_made_for_the_table_the_pmc_has():
     from aaspire_mas.baby.planned_line import routes_for
     assert routes_for(Layout(cols=4, rows=3)) == "sim-full"
     assert routes_for(Layout(cols=4, rows=3, holes=frozenset({(2, 1)}))) == "sim"
-    assert routes_for(Layout(cols=3, rows=4, holes=frozenset({(2, 3)}))) == "lab"
+    assert routes_for(Layout(cols=3, rows=4)) == "lab"                       # the lab's table, every flyway
     with pytest.raises(ValueError, match="no route layout"):
         routes_for(Layout(cols=5, rows=5))
 
