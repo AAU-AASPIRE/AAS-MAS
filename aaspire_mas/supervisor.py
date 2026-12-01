@@ -92,7 +92,13 @@ class Supervisor(Agent):
         child.wait = 0.0
         self.trace("lifecycle", event="restarted" if previous else "spawned", child=child.name, child_run=agent._chain.run,
                    **({"previous_run": previous._chain.run} if previous else {}))
+        await self._children_changed()
         return agent
+
+    async def _children_changed(self) -> None:
+        """Its interface (its children) published again."""
+        if self.running:
+            await self._announce(self.lifecycle)
 
     async def _retry(self, child: Child, wait: float) -> None:
         await self.clock.sleep(wait)
@@ -132,6 +138,7 @@ class Supervisor(Agent):
             await child.agent.stop()
         self.trace("lifecycle", event="ended", child=name, reason=reason)
         del self.children[name]
+        await self._children_changed()
 
     async def stop(self) -> None:
         # A child that stops last (the recorder) is left to the runtime: it stops it once every other
