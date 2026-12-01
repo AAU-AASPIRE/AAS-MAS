@@ -1,0 +1,46 @@
+"""Bookings with priority (mas-framework.md 5.4 to 5.6): a unit plans around the bookings of the units
+above it, never over one that is due or started; the answers to renew and confirm name the overlaps."""
+import json
+
+from aaspire_mas.message import I40Message
+from aaspire_mas.protocols.bookings import (BOOK, BOOKED, BOOKING, CONFIRM, RENEW, STARTED, BookingList, answer,
+                                            booked_of)
+
+
+def key(slack: float, unit: str) -> str:
+    return json.dumps([1, slack, 0.0, 0.0, unit])
+
+
+def test_a_unit_plans_over_the_bookings_of_units_below_it_that_are_not_due():
+    bookings, now = BookingList(), 100.0
+    low, high = key(50.0, "low"), key(5.0, "high")
+    booked, _ = bookings.book("low", "low-agent", "label", 110.0, 4.0, now, tentative=True, priority=low)
+    assert booked.above(high) is False and bookings.bookings[booked.id].above(json.dumps([2])) is True
+    assert bookings.earliest(4.0, 108.0, now, "high", high) == 108.0          # the lower one gives way
+    assert bookings.earliest(4.0, 108.0, now, "high") == 114.0                # without a priority: around it
+    assert bookings.earliest(4.0, 108.0, now, "lower", key(90.0, "lower")) == 114.0   # a unit below: around it
+    bookings.mark("low", "label", STARTED)
+    assert bookings.earliest(4.0, 108.0, now, "high", high) == 114.0          # started: never taken over
+    bookings.book("other", "other-agent", "fill", now, 4.0, now, tentative=False, priority=low)
+    assert bookings.earliest(2.0, now, now, "high", high) == 104.0            # due now: never taken over
+
+
+def test_renew_and_confirm_name_the_bookings_that_overlap_now():
+    bookings, now = BookingList(), 100.0
+
+    def message(type_, **values):
+        return I40Message(type_, "low-agent", "station", "c", [
+            {"modelType": "Property", "idShort": k, "valueType": "xs:string", "value": str(v)} for k, v in values.items()],
+            protocol=BOOKING)
+    first = booked_of(answer(bookings, message(BOOK, Unit="low", Step="label", Start=110.0, Duration=4.0,
+                                               Tentative=True, Priority=key(50.0, "low")), now))
+    assert first is not None and first[1] == []
+    over = booked_of(answer(bookings, message(BOOK, Unit="high", Step="label", Start=108.0, Duration=4.0,
+                                              Tentative=True, Priority=key(5.0, "high")), now))
+    assert [c.unit for c in over[1]] == ["low"]
+    renewed = answer(bookings, message(RENEW, BookingId=first[0].id), now + 1)
+    assert renewed.type == BOOKED and [c.unit for c in booked_of(renewed)[1]] == ["high"]
+    assert booked_of(renewed)[1][0].above(key(50.0, "low"))
+    confirmed = booked_of(answer(bookings, message(CONFIRM, BookingId=first[0].id), now + 2))
+    assert confirmed[0].state == "confirmed" and [c.unit for c in confirmed[1]] == ["high"]
+

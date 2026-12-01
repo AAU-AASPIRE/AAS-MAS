@@ -38,11 +38,11 @@ import asyncio
 import json
 from typing import Awaitable, Callable
 
-from aaspire_mas import Agent, Match, OnMessage
+from aaspire_mas import Agent
 from aaspire_mas.agent import NotReady
 from aaspire_mas.protocols import bidding as i40
-from aaspire_mas.protocols.bookings import (BOOK, BOOKED, BOOKING, CANCEL, CONFIRM, DONE as BOOKING_DONE,
-                                            FAILED as BOOKING_FAILED, RENEW, STARTED, BookingList)
+from aaspire_mas.protocols.bookings import (BOOKING, DONE as BOOKING_DONE, FAILED as BOOKING_FAILED, STARTED,
+                                            BookingList, Bookings, answer as answer_booking)
 from aaspire_mas.protocols.cnp import Awards, Calls, serve_calls
 from aaspire_mas.protocols.events import RECONFIGURED, STEP_FAILED, Events
 from aaspire_mas.protocols.quotes import (AFTER_RECONFIGURATION, BUSY, CANNOT_DO, QUOTE, QUOTING, READY,
@@ -442,29 +442,6 @@ class ResourceAgent(Agent):
     # Bookings -----------------------------------------------------------------------------------------
 
     async def booking(self, message: i40.I40Message) -> i40.I40Message:
-        values = {e.get("idShort"): e.get("value") for e in message.elements}
-        now = self.clock.now()
-        try:
-            if message.type == BOOK:
-                booked, conflicts = self.bookings.book(str(values.get("Unit") or message.sender), message.sender,
-                                                       str(values.get("Step") or ""), float(values["Start"]),
-                                                       float(values["Duration"]), now,
-                                                       str(values.get("Tentative", "true")).lower() == "true")
-            elif message.type == RENEW:
-                booked, conflicts = self.bookings.renew(str(values["BookingId"]), now), []
-            elif message.type == CONFIRM:
-                booked, conflicts = self.bookings.confirm(str(values["BookingId"]), now), []
-            else:
-                booked, conflicts = self.bookings.cancel(str(values["BookingId"])), []
-        except (KeyError, ValueError, TypeError) as e:
-            return message.answer(i40.REFUSE, refusal([f"{type(e).__name__}: {e}"]), ROLE)
+        found = answer_booking(self.bookings, message, self.clock.now())
         await self.publish_state()
-        return message.answer(BOOKED, [booked.element(), {"modelType": "SubmodelElementCollection", "idShort": "Conflicts",
-                                                         "value": [c.element() for c in conflicts]}], ROLE)
-
-
-class Bookings(OnMessage):
-    matches = Match(protocol=BOOKING, type=(BOOK, RENEW, CONFIRM, CANCEL))
-
-    async def handle(self, message: i40.I40Message) -> None:
-        await self.send(await self.agent.booking(message))
+        return found
