@@ -10,6 +10,7 @@ is passed over (events can come out of order after a recovery).
 | --- | --- | --- |
 | ``Up`` / ``Down`` | supervisor (liveliness, the agent's interface) | an agent came, or went without stopping |
 | ``Reconfigured`` | resource agent | a skill was created or changed: quotes change |
+| ``Relocated`` | resource agent | it was put somewhere else on the table (its station): travel changes |
 | ``StepFailed`` | resource agent | a step failed (the error) |
 | ``Late`` | product agent | its unit is behind its plan |
 | ``PlanChanged``, ``Released`` | product agent | conflict sets change; the unit left the line |
@@ -23,6 +24,7 @@ import json
 
 UP, DOWN, RECONFIGURED, STEP_FAILED, LATE = "Up", "Down", "Reconfigured", "StepFailed", "Late"
 PLAN_CHANGED, RELEASED, SUSPECTED, ADMITTED, BATCH_DONE = "PlanChanged", "Released", "Suspected", "Admitted", "BatchDone"
+RELOCATED = "Relocated"
 HISTORY = 32
 
 

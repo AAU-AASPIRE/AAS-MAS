@@ -8,7 +8,13 @@ once the units queue for it. ``start`` brings a line up in the order of mas-star
 supervisor (watching the line), the recorder (its child), the resource agents (its children, each
 through its start-up to ready), then a batch agent that admits units up to the WIP limit.
 
+**The lab's table** (``LAB``): the stations around the 3 × 4 flyway table (720 × 960 mm, the top
+right flyway missing) at their transfer points, as plan-planar-test.md (section 2) proposes; two filling
+stations, the second farther from the Infeed and the Stoppering (``asymmetric``) or as far (``symmetric``),
+and units that travel between them on their own shuttle (a ``TravelModel``).
+
     python -m aaspire_mas.baby --units 4 --wip 3                  # in this process, in simulated time
+    python -m aaspire_mas.baby --table lab --units 6 --policy nearest
     python -m aaspire_mas.baby --transport zenoh --role resources # the stations, over Zenoh
     python -m aaspire_mas.baby --transport zenoh --role order --units 3 --connect tcp/127.0.0.1:7447
 """
@@ -19,6 +25,8 @@ from dataclasses import dataclass, field, replace
 from aaspire_mas.journal import JournalStore, MemoryJournal, Recorder
 from aaspire_mas.line.batch import BatchAgent
 from aaspire_mas.supervisor import PERMANENT, Child, Supervisor
+
+from aaspire_mas.protocols.travel import MANHATTAN, TravelModel
 
 from .product import RecipeProduct, Settings, Step
 from .resource import Run, Skill, SkillResource
@@ -35,6 +43,33 @@ STATIONS: dict[str, list[Skill]] = {
 
 VIAL = [Step("fill", "Fill", 5.0), Step("cap", "Cap", 3.0, ("fill",)), Step("inspect", "Inspect", 2.0, ("cap",)),
         Step("weigh", "Weigh", 3.0, ("cap",)), Step("label", "Label", 2.0, ("inspect", "weigh"))]
+
+# The lab's table: transfer points (x, y, rz: mm, degrees). A station's rz is its module's yaw plus 180
+# (the shuttle faces the module): left edge 90, right edge -90, top edge 0.
+LAB = {
+    "asymmetric": {"enter": (60.0, 120.0, 0.0), "exit": (600.0, 60.0, 0.0),
+                   "filler-1": (60.0, 600.0, 90.0), "filler-2": (660.0, 360.0, -90.0),
+                   "stopper": (120.0, 900.0, 0.0), "capper": (360.0, 900.0, 0.0)},
+    "symmetric": {"enter": (360.0, 60.0, 0.0), "exit": (600.0, 60.0, 0.0),
+                  "filler-1": (60.0, 480.0, 90.0), "filler-2": (660.0, 480.0, -90.0),
+                  "stopper": (360.0, 900.0, 0.0), "capper": (120.0, 900.0, 0.0)},
+}
+LAB_SKILLS = {"filler-1": [Skill("Fill", 8.0)], "filler-2": [Skill("Fill", 8.0)],
+              "stopper": [Skill("Stopper", 3.0)], "capper": [Skill("Cap", 3.0)]}
+LAB_VIAL = [Step("fill", "Fill", 8.0), Step("stopper", "Stopper", 3.0, ("fill",)), Step("cap", "Cap", 3.0, ("stopper",))]
+
+
+def lab(layout: str = "asymmetric", scale: float = 1.0, travel: TravelModel | None = None, policy: str = "earliest-finish",
+        settings: Settings | None = None) -> tuple[dict, dict, list[Step], Settings]:
+    """The lab's table: its stations' skills, their transfer points, the vial's recipe, and the units'
+    settings (where they enter and leave, how they travel, their policy)."""
+    poses = LAB[layout]
+    skills = {name: [replace(s, duration=s.duration * scale, setup=s.setup * scale) for s in found]
+              for name, found in LAB_SKILLS.items()}
+    travel = travel or TravelModel(MANHATTAN, speed=500.0 / scale, accel=2000.0 / scale ** 2,
+                                   turn_speed=172.0 / scale)
+    settings = replace(settings or Settings(), travel=travel, policy=policy, enter=poses["enter"], exit=poses["exit"])
+    return skills, {name: poses[name] for name in skills}, [replace(s, duration=s.duration * scale) for s in LAB_VIAL], settings
 
 
 def stations(scale: float = 1.0, faults: dict[str, int] | None = None) -> dict[str, list[Skill]]:
@@ -59,7 +94,8 @@ class Line:
 
 
 async def start(supervisor_name: str = "supervisor", resources: dict[str, list[Skill]] | None = None,
-                journal: JournalStore | None = None, watch_line: bool = True) -> Line:
+                journal: JournalStore | None = None, watch_line: bool = True,
+                stations: dict[str, tuple[float, float, float]] | None = None) -> Line:
     """The line's start-up, in order: supervisor, recorder, resource agents (each ready before the next)."""
     supervisor = Supervisor(supervisor_name, watch_line=watch_line)
     await supervisor.start()
@@ -67,7 +103,9 @@ async def start(supervisor_name: str = "supervisor", resources: dict[str, list[S
     if journal is not None:
         await supervisor.supervise(Child("recorder", lambda previous: Recorder(journal)))
     for name, skills in (resources or {}).items():
-        agent = await supervisor.supervise(Child(name, lambda previous, n=name, s=skills: SkillResource(n, s), PERMANENT))
+        at = (stations or {}).get(name)
+        agent = await supervisor.supervise(Child(name, lambda previous, n=name, s=skills, at=at: SkillResource(
+            n, s, previous.station if previous is not None else at), PERMANENT))
         if agent is not None:
             line.resources[name] = agent
     return line
@@ -87,5 +125,5 @@ async def order(line: Line, units: int, wip: int = 3, steps: list[Step] | None =
     return agent
 
 
-__all__ = ["Line", "RecipeProduct", "Run", "STATIONS", "Settings", "Skill", "SkillResource", "Step", "VIAL", "MemoryJournal",
-           "order", "recipe", "start", "stations"]
+__all__ = ["LAB", "Line", "RecipeProduct", "Run", "STATIONS", "Settings", "Skill", "SkillResource", "Step", "VIAL",
+           "MemoryJournal", "lab", "order", "recipe", "start", "stations"]

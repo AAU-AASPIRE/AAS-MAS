@@ -1,14 +1,17 @@
 """The baby line's product agent: one per unit, its steps a recipe (a precedence graph of named skills,
 no bill of processes and no matching). Each round:
 
-1. it **plans** (``Planner``): the ready steps and the frontier quoted, chosen by earliest finish,
-   the next step booked firmly and the frontier tentatively, giving way to the units above it;
-   ``PlanChanged`` when the plan is not the last one;
-2. it **waits** until the next step is due, or until the plan must be made again: a renewal found a
-   booking lapsed or a unit above in its slot, a resource it booked was reconfigured, failed a step
-   or went down, an order paused or quarantined it;
-3. it **calls for proposals** for the next step, to the resource it booked (VDI/VDE 2193-2: binding),
-   asking again while that one is busy; ``Late`` when it starts later than booked;
+1. it **plans** (``Planner``): the steps within its horizon quoted, the sequence of stations chosen by
+   its policy (``Settings.policy``; the travel between stations counted with ``Settings.travel`` from
+   where the unit is), the next step booked firmly and the rest tentatively, giving way to the units
+   above it; ``PlanChanged`` when the plan is not the last one;
+2. it **waits** until it must set off for the next step (its start less the travel), or until the plan
+   must be made again: a renewal found a booking lapsed or a unit above in its slot, a station it
+   booked was reconfigured, moved, failed a step or went down, an order paused or quarantined it;
+3. it **sets off**: its booking confirmed again first (a unit above may have taken it: J4, before the
+   move, not after), then the move to the station's transfer point on its own shuttle (``moves``; the
+   baby line's travel is the estimate's time), then the **call for proposals** to that station
+   (VDI/VDE 2193-2: binding), asking again while it is busy; ``Late`` when it starts later than booked;
 4. it **accepts** and waits for the result; a resource that gives none in time is ``Suspected``; a
    step that fails is planned again without that resource (``retries`` times).
 
@@ -29,8 +32,10 @@ from aaspire_mas.governance import PAUSE, QUARANTINE
 from aaspire_mas.protocols import bidding as b
 from aaspire_mas.protocols.bookings import BOOKING
 from aaspire_mas.protocols.cnp import Initiator, LateProposals
-from aaspire_mas.protocols.events import DOWN, LATE, PLAN_CHANGED, RECONFIGURED, RELEASED, STEP_FAILED, SUSPECTED, Events
+from aaspire_mas.protocols.events import (DOWN, LATE, PLAN_CHANGED, RECONFIGURED, RELEASED, RELOCATED, STEP_FAILED,
+                                          SUSPECTED, Events)
 from aaspire_mas.protocols.planning import Graph, Planner, Slot, Task, priority
+from aaspire_mas.protocols.travel import Pose, TravelModel
 from aaspire_mas.protocols.quotes import QUOTING
 
 from .resource import required
@@ -56,6 +61,14 @@ class Done:
 
 
 @dataclass
+class Move:
+    to: str                               # the station's agent, or "exit"
+    start: float
+    end: float
+    distance: float                       # mm
+
+
+@dataclass
 class Settings:
     horizon: int = 3                      # steps booked beyond the next (12.5: 3)
     renew_seconds: float = 5.0            # tentative bookings renewed (12.5: 5 s)
@@ -66,6 +79,10 @@ class Settings:
     retries: int = 1                      # a failed step planned again without its resource
     replans: int = 20                     # plans for one step before it is given up
     due: float | None = None              # the unit's due time (seconds since the epoch)
+    policy: str = "earliest-finish"       # how it chooses its stations (planning.POLICIES)
+    travel: TravelModel | None = None     # the travel between stations (None: not counted)
+    enter: Pose | None = None             # where a unit comes onto the table (the Infeed)
+    exit: Pose | None = None              # where it leaves it (the Outfeed)
 
 
 class RecipeProduct(Agent):
@@ -85,13 +102,17 @@ class RecipeProduct(Agent):
         self.quarantined = ""                             # why, if it goes to quarantine
         self.current: str | None = None                   # the step accepted, its result not in
         self.in_question: str | None = None
-        self.planner = Planner(self, self.settings.horizon, self.settings.answer_seconds)
+        self.at: Pose | None = self.settings.enter      # where the unit is on the table
+        self.moves: list[Move] = []
+        self.planner = Planner(self, self.settings.horizon, self.settings.answer_seconds, policy=self.settings.policy,
+                               travel=self.settings.travel, position=lambda: self.at)
         self.events = Events(self)
         self._replan = asyncio.Event()
         self.replan_why = ""
         self.signature: tuple = ()
         if previous is not None:                          # the same unit, restarted
             self.unit, self.history, self.graph = previous.unit, previous.history, previous.graph
+            self.at, self.moves = previous.at, previous.moves
             self.released_at, self.in_question = previous.released_at, previous.current
             self.planner.booked, self.planner.left_out = previous.planner.booked, previous.planner.left_out
         self.context.update(unit=self.unit, product=address.rsplit("-", 1)[0])
@@ -110,7 +131,7 @@ class RecipeProduct(Agent):
             self.released_at = self.clock.now()
 
     async def setup(self) -> None:
-        self._events = await self.events.subscribe(RECONFIGURED, STEP_FAILED, DOWN, history=False)
+        self._events = await self.events.subscribe(RECONFIGURED, RELOCATED, STEP_FAILED, DOWN, history=False)
         self.publishes(*(f"events/{k}/{self.address}" for k in (PLAN_CHANGED, LATE, SUSPECTED, RELEASED)))
         for behaviour in (Work(), Renewals(self.settings.renew_seconds), Watch(), LateProposals()):
             self.add_behaviour(behaviour)
@@ -155,12 +176,13 @@ class RecipeProduct(Agent):
                     continue
                 self.history.append(Done(self.graph.ready()[0].id if self.graph.ready() else "", "nobody", detail=plan.why))
                 return
-            if await self._wait(head.start) or self.paused or self.quarantined:
+            if await self._wait(head.start - head.travel) or self.paused or self.quarantined:
                 self.trace("plan", event="again", why=self.replan_why or ("paused" if self.paused else "quarantine"))
                 continue
             if why := await self.planner.due(head.task.id, self.priority()):
                 self.trace("plan", event="again", why=why)
                 continue
+            await self.move(head.agent, head.station)
             done = await self.step(head)
             if done is None:                               # refused: planned again
                 if plans > settings.replans:
@@ -236,8 +258,24 @@ class RecipeProduct(Agent):
                 pass
         await super().stop()
 
+    async def move(self, to: str, station: Pose | None) -> None:
+        """The unit carried to ``station`` by its own shuttle (the baby line: the estimate's time)."""
+        travel = self.settings.travel
+        if travel is None or station is None or self.at is None or station == self.at:
+            self.at = station or self.at
+            return
+        start, seconds = self.clock.now(), travel.seconds(self.at, station)
+        distance = travel.distance(self.at, station)
+        with self.correlated(step=f"to {to}"):
+            self.trace("move", to=to, distance=round(distance, 1), seconds=round(seconds, 3))
+            await self.clock.sleep(seconds)
+        self.moves.append(Move(to, start, self.clock.now(), distance))
+        self.at = station
+
     async def finish(self) -> None:
         await self.planner.release()
+        if self.complete and self.settings.exit is not None:
+            await self.move("exit", self.settings.exit)
         if self.quarantined and not any(d.outcome == "quarantine" for d in self.history):
             self.history.append(Done(self.current or "", "quarantine", detail=self.quarantined))
         outcome = "done" if self.complete else "quarantine" if self.quarantined else "failed"
@@ -293,5 +331,5 @@ class Watch(Cyclic):
             return
         booked = {resource for _, resource, _ in agent.planner.bookings}
         source = str(event.data.get("agent") or event.source)
-        if event.kind == RECONFIGURED or source in booked:
+        if event.kind in (RECONFIGURED, RELOCATED) or source in booked:
             agent.replan(f"{event.kind} from {source}")

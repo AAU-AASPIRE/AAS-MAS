@@ -134,3 +134,37 @@ class TravelModel:
         if not legs and turn == 0.0:
             return 0.0
         return sum(leg_seconds(d, self.speed, self.accel) for d in legs) + turn + self.overhead
+
+
+class Stationed:
+    """A resource agent at a station on the table (``station``: its transfer point, a pose; None: not on
+    the table). ``relocate`` moves it: its interface and state say where it is now, and ``Relocated`` tells
+    the units (those that booked it plan again). The first placement is no move: no event."""
+
+    station: Pose | None = None
+
+    def station_element(self) -> list[dict]:
+        """The station as a proposal's interaction element (none when it is not on the table)."""
+        if self.station is None:
+            return []
+        return [{"modelType": "SubmodelElementCollection", "idShort": "Station", "value": [
+            {"modelType": "Property", "idShort": n, "valueType": "xs:double", "value": str(v)}
+            for n, v in zip(("X", "Y", "Rz"), self.station)]}]
+
+    async def relocate(self, station: Pose | None) -> bool:
+        """Whether it moved."""
+        from .events import RELOCATED
+        station = tuple(float(v) for v in station) if station is not None else None
+        if station == self.station:
+            return False
+        before, self.station = self.station, station
+        self.trace("lifecycle", event="relocated", station=list(station) if station else None,
+                   before=list(before) if before else None)
+        if not self.running:
+            return True
+        await self._announce(self.lifecycle)
+        await self.publish_state()
+        if before is not None:
+            await self.events.publish(RELOCATED, station=json.dumps(list(station) if station else None),
+                                      before=json.dumps(list(before)))
+        return True
