@@ -19,7 +19,7 @@ test = ["pytest>=7,<9", "asyncua>=1.1"]
 aaspire-mas = "aaspire_mas.line.__main__:main"
 
 [tool.setuptools]
-packages = ["aaspire_mas", "aaspire_mas.line", "aaspire_mas.protocols", "aaspire_mas.transport"]
+packages = ["aaspire_mas", "aaspire_mas.baby", "aaspire_mas.line", "aaspire_mas.protocols", "aaspire_mas.transport"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

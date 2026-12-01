@@ -1,0 +1,297 @@
+"""The baby line's product agent: one per unit, its steps a recipe (a precedence graph of named skills,
+no bill of processes and no matching). Each round:
+
+1. it **plans** (``Planner``): the ready steps and the frontier quoted, chosen by earliest finish,
+   the next step booked firmly and the frontier tentatively, giving way to the units above it;
+   ``PlanChanged`` when the plan is not the last one;
+2. it **waits** until the next step is due, or until the plan must be made again: a renewal found a
+   booking lapsed or a unit above in its slot, a resource it booked was reconfigured, failed a step
+   or went down, an order paused or quarantined it;
+3. it **calls for proposals** for the next step, to the resource it booked (VDI/VDE 2193-2: binding),
+   asking again while that one is busy; ``Late`` when it starts later than booked;
+4. it **accepts** and waits for the result; a resource that gives none in time is ``Suspected``; a
+   step that fails is planned again without that resource (``retries`` times).
+
+At the end it gives its bookings back and publishes ``Released``. Restarted by its supervisor after a
+crash, it is the same unit (``previous``); a step it had accepted without a result is in question, and
+the unit goes to quarantine (D17). Orders: pause (it starts no step), resume, quarantine (after the
+step that runs), stop.
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import uuid
+
+from aaspire_mas import Agent, Cyclic, OneShot, Periodic
+from aaspire_mas.agent import NOTHING
+from aaspire_mas.governance import PAUSE, QUARANTINE
+from aaspire_mas.protocols import bidding as b
+from aaspire_mas.protocols.bookings import BOOKING
+from aaspire_mas.protocols.cnp import Initiator, LateProposals
+from aaspire_mas.protocols.events import DOWN, LATE, PLAN_CHANGED, RECONFIGURED, RELEASED, STEP_FAILED, SUSPECTED, Events
+from aaspire_mas.protocols.planning import Graph, Planner, Slot, Task, priority
+from aaspire_mas.protocols.quotes import QUOTING
+
+from .resource import required
+
+
+@dataclass(frozen=True)
+class Step:
+    id: str
+    skill: str
+    duration: float                       # expected
+    after: tuple[str, ...] = ()
+
+
+@dataclass
+class Done:
+    step: str
+    outcome: str                          # done, failed, nobody, quarantine
+    resource: str = ""
+    start: float = 0.0
+    end: float = 0.0
+    reconfigured: bool = False
+    detail: str = ""
+
+
+@dataclass
+class Settings:
+    horizon: int = 3                      # steps booked beyond the next (12.5: 3)
+    renew_seconds: float = 5.0            # tentative bookings renewed (12.5: 5 s)
+    answer_seconds: float = 1.0           # a call's and a quote request's deadline
+    step_seconds: float = 600.0           # a step's result awaited; a step waited for
+    again_seconds: float = 1.0            # asked again while busy
+    late_seconds: float = 2.0             # later than booked by more: Late
+    retries: int = 1                      # a failed step planned again without its resource
+    replans: int = 20                     # plans for one step before it is given up
+    due: float | None = None              # the unit's due time (seconds since the epoch)
+
+
+class RecipeProduct(Agent):
+    kind = "product"
+    protocols = ((b.BIDDING, b.REQUESTER), (QUOTING, b.REQUESTER), (BOOKING, b.REQUESTER))
+    controls = Agent.controls + (QUARANTINE,)
+
+    def __init__(self, address: str, recipe: list[Step], settings: Settings | None = None,
+                 previous: "RecipeProduct | None" = None, runtime=None):
+        super().__init__(address, runtime)
+        self.recipe, self.settings = recipe, settings or Settings()
+        self.graph = Graph(Task(s.id, [f"cap/**/{s.skill}/**"], [required(s.skill)], s.duration, s.after) for s in recipe)
+        self.unit = f"urn:uuid:{uuid.uuid4()}"
+        self.released_at: float | None = None             # admitted: the release order of the priority key
+        self.history: list[Done] = []
+        self.finished = asyncio.Event()
+        self.quarantined = ""                             # why, if it goes to quarantine
+        self.current: str | None = None                   # the step accepted, its result not in
+        self.in_question: str | None = None
+        self.planner = Planner(self, self.settings.horizon, self.settings.answer_seconds)
+        self.events = Events(self)
+        self._replan = asyncio.Event()
+        self.replan_why = ""
+        self.signature: tuple = ()
+        if previous is not None:                          # the same unit, restarted
+            self.unit, self.history, self.graph = previous.unit, previous.history, previous.graph
+            self.released_at, self.in_question = previous.released_at, previous.current
+            self.planner.booked, self.planner.left_out = previous.planner.booked, previous.planner.left_out
+        self.context.update(unit=self.unit, product=address.rsplit("-", 1)[0])
+
+    @property
+    def complete(self) -> bool:
+        return self.graph.finished
+
+    def describe(self) -> dict:
+        return {"unit": self.unit, "steps": [s.id for s in self.recipe], "done": list(self.graph.done),
+                "next": self.planner.plan.head.task.id if self.planner.plan.head else None,
+                "quarantined": self.quarantined or None}
+
+    async def prepare(self) -> None:
+        if self.released_at is None:
+            self.released_at = self.clock.now()
+
+    async def setup(self) -> None:
+        self._events = await self.events.subscribe(RECONFIGURED, STEP_FAILED, DOWN, history=False)
+        self.publishes(*(f"events/{k}/{self.address}" for k in (PLAN_CHANGED, LATE, SUSPECTED, RELEASED)))
+        for behaviour in (Work(), Renewals(self.settings.renew_seconds), Watch(), LateProposals()):
+            self.add_behaviour(behaviour)
+
+    def priority(self) -> str:
+        return priority(self.clock.now(), self.graph.remaining(), self.released_at or 0.0, self.unit, self.settings.due)
+
+    def replan(self, why: str) -> None:
+        """The plan is to be made again (woken if it waits)."""
+        self.replan_why = why
+        self._replan.set()
+
+    async def control(self, action: str, arguments: dict) -> str | None:
+        if action == QUARANTINE:
+            self.quarantined = str(arguments.get("why") or "a person's order")
+            self.replan("quarantine")
+            return None
+        found = await super().control(action, arguments)
+        if action == PAUSE:
+            self.replan("paused")
+        return found
+
+    # A round ------------------------------------------------------------------------------------------
+
+    async def go(self) -> None:
+        clock, settings = self.clock, self.settings
+        plans, since = 0, clock.monotonic()
+        while not self.graph.finished and not self.quarantined:
+            await self.unpaused()
+            self._replan.clear()
+            plan = await self.planner.make(self.graph, self.priority())
+            plans += 1
+            if plan.signature() != self.signature:
+                self.signature = plan.signature()
+                await self.events.publish(PLAN_CHANGED, next=plan.head.task.id if plan.head else "",
+                                          at=plan.head.agent if plan.head else "", steps=len(plan.slots),
+                                          finish=plan.slots[-1].end if plan.slots else 0.0)
+            head = plan.head
+            if head is None:
+                if plan.waiting and clock.monotonic() - since < settings.step_seconds and plans < settings.replans * 10:
+                    await self._wait(clock.now() + settings.again_seconds)
+                    continue
+                self.history.append(Done(self.graph.ready()[0].id if self.graph.ready() else "", "nobody", detail=plan.why))
+                return
+            if await self._wait(head.start) or self.paused or self.quarantined:
+                self.trace("plan", event="again", why=self.replan_why or ("paused" if self.paused else "quarantine"))
+                continue
+            if why := await self.planner.due(head.task.id, self.priority()):
+                self.trace("plan", event="again", why=why)
+                continue
+            done = await self.step(head)
+            if done is None:                               # refused: planned again
+                if plans > settings.replans:
+                    self.history.append(Done(head.task.id, "nobody", head.agent, detail=f"planned {plans} times"))
+                    return
+                continue
+            self.history.append(done)
+            plans, since = 0, clock.monotonic()
+            if done.outcome == "done":
+                self.graph.complete(head.task.id)
+                self.planner.done(head.task.id)
+            else:
+                left_out = self.planner.left_out.setdefault(head.task.id, set())
+                left_out.add(head.agent)
+                self.planner.done(head.task.id)
+                if len(left_out) > settings.retries:
+                    return
+
+    async def _wait(self, until: float) -> bool:
+        """Until ``until``; whether the plan is to be made again first."""
+        left = until - self.clock.now()
+        if left <= 0:
+            return self._replan.is_set()
+        try:
+            await asyncio.wait_for(self._replan.wait(), left)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def step(self, slot: Slot) -> Done | None:
+        """The next step at the resource booked: called for, accepted, its result. None: it refused (not
+        because busy), so the plan is made again."""
+        clock, settings, task = self.clock, self.settings, slot.task
+        initiator = Initiator(self)
+        with self.correlated(step=task.id):
+            asked = clock.monotonic()
+            while True:
+                round_ = await initiator.call(task.elements, to=[slot.agent], seconds=settings.answer_seconds)
+                if round_.proposals:
+                    break
+                if not round_.busy or clock.monotonic() - asked > settings.step_seconds or self.paused or self.quarantined:
+                    return None                            # planned again (its booking kept or given back then)
+                await clock.sleep(settings.again_seconds)
+            proposal = round_.proposals[0]
+            start = clock.now()
+            if start - slot.start > settings.late_seconds:
+                await self.events.publish(LATE, step=task.id, resource=slot.agent, by=round(start - slot.start, 3))
+            self.current = task.id
+            self.trace("step", event="accepted", node=task.id, resource=slot.agent)
+            await round_.accept(proposal)
+            result = await round_.result(settings.step_seconds)
+            done = Done(task.id, "failed", slot.agent, start)
+            if result is None:
+                done.detail = "no result in time"
+                await self.events.publish(SUSPECTED, resource=slot.agent, step=task.id)
+            elif result.type == b.DONE:
+                done.outcome = "done"
+                done.reconfigured = any(c.get("idShort") == "Reconfigured" and c.get("value") == "true"
+                                        for r in result.elements for c in r.get("value", []))
+            else:
+                done.detail = "; ".join(t["text"] for e in result.elements for t in e.get("value", []) if isinstance(t, dict))
+            done.end = clock.now()
+            self.trace("step", event=done.outcome, node=task.id, resource=slot.agent,
+                       **({"detail": done.detail} if done.detail else {}))
+            self.current = None
+            return done
+
+    async def stop(self) -> None:
+        if self.running and not self.finished.is_set():   # stopped before its end: its bookings given back
+            try:
+                await asyncio.wait_for(self.planner.release(), 5.0)
+            except (asyncio.TimeoutError, Exception):      # noqa: BLE001 (they lapse by themselves)
+                pass
+        await super().stop()
+
+    async def finish(self) -> None:
+        await self.planner.release()
+        if self.quarantined and not any(d.outcome == "quarantine" for d in self.history):
+            self.history.append(Done(self.current or "", "quarantine", detail=self.quarantined))
+        outcome = "done" if self.complete else "quarantine" if self.quarantined else "failed"
+        await self.events.publish(RELEASED, unit=self.unit, outcome=outcome)
+        self.finished.set()
+
+
+class Work(OneShot):
+    matches = NOTHING
+
+    async def run(self) -> None:
+        agent: RecipeProduct = self.agent
+        crashed = False
+        try:
+            if agent.in_question is not None:             # restarted in the middle of a step (D17)
+                agent.quarantined = f"{agent.in_question} in question after a restart: the unit's state is unconfirmed"
+                agent.history.append(Done(agent.in_question, "quarantine", detail=agent.quarantined))
+                agent.decide("quarantine", agent.in_question, alternatives=["go on", "quarantine"],
+                             criteria="a step accepted without a result: its state is unconfirmed (D17)")
+            else:
+                await agent.go()
+        except Exception:
+            crashed = True                                # restarted by its supervisor: not finished
+            raise
+        finally:
+            if not crashed and agent.running:
+                await agent.finish()
+
+
+class Renewals(Periodic):
+    """The tentative bookings renewed; a lapse, or a unit above in a slot, makes the plan again."""
+    matches = NOTHING
+    critical = False
+
+    async def run(self) -> None:
+        agent: RecipeProduct = self.agent
+        if agent.planner.booked:
+            why = await agent.planner.renew(agent.priority())
+            if why:
+                agent.replan(why)
+
+
+class Watch(Cyclic):
+    """Line events that touch the plan: a resource booked that was reconfigured (quotes change), failed
+    a step or went down."""
+    matches = NOTHING
+    critical = False
+
+    async def run(self) -> None:
+        agent: RecipeProduct = self.agent
+        event = await agent._events.get()
+        if event is None:
+            return
+        booked = {resource for _, resource, _ in agent.planner.bookings}
+        source = str(event.data.get("agent") or event.source)
+        if event.kind == RECONFIGURED or source in booked:
+            agent.replan(f"{event.kind} from {source}")

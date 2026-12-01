@@ -8,6 +8,9 @@ is a product agent spawned through the supervisor (restarted if it crashes, ende
 released), named ``<product>-<n>``, its number ``n`` the unit's in the batch (for conditions on every
 n-th product). It reports each unit's end to whoever ordered (the product agents do, in the order's
 conversation) and publishes ``Admitted`` and, after the last unit, ``BatchDone``.
+
+Its units are the line's product agents (``ProductAgent``, from the product's AAS), or whatever
+``make_unit(n, name, previous)`` makes: an agent with a ``unit`` and a ``finished`` event.
 """
 from __future__ import annotations
 
@@ -25,16 +28,19 @@ from .product import ProductAgent
 class BatchAgent(Agent):
     kind = "batch"
 
-    def __init__(self, address: str, product: dict, quantity: int, supervisor: Supervisor, names: list[str],
+    def __init__(self, address: str, product: dict | str, quantity: int, supervisor: Supervisor, names: list[str],
                  wip: int = 1, report_to: tuple[str, str] | None = None,
-                 product_options: dict | None = None, runtime=None):
+                 product_options: dict | None = None,
+                 make_unit: Callable[[int, str, Agent | None], Agent] | None = None, runtime=None):
         super().__init__(address, runtime)
         self.product, self.quantity, self.supervisor, self.names = product, quantity, supervisor, names
         self.wip, self.report_to, self.product_options = max(1, wip), report_to, product_options or {}
+        self.make_unit = make_unit
         self.units: list[ProductAgent] = []
         self.done = asyncio.Event()
         self.events = Events(self)
-        self.context.update(batch=address, product=product["assetAdministrationShells"][0]["idShort"])
+        self.context.update(batch=address, product=product["assetAdministrationShells"][0]["idShort"]
+                            if isinstance(product, dict) else str(product))
 
     def describe(self) -> dict:
         return {"quantity": self.quantity, "wip": self.wip, "admitted": len(self.units),
@@ -46,8 +52,11 @@ class BatchAgent(Agent):
 
     def make(self, n: int, name: str) -> Callable[[Agent | None], Agent]:
         def make(previous: Agent | None) -> Agent:
-            agent = ProductAgent(name, self.product, report_to=self.report_to, count=n, previous=previous,
-                                 runtime=self.runtime, **self.product_options)
+            if self.make_unit is not None:
+                agent = self.make_unit(n, name, previous)
+            else:
+                agent = ProductAgent(name, self.product, report_to=self.report_to, count=n, previous=previous,
+                                     runtime=self.runtime, **self.product_options)
             agent.context.update(batch=self.address)
             return agent
         return make
