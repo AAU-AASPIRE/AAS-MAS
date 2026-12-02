@@ -36,7 +36,9 @@ from aaspire_mas.protocols.bookings import BOOKING, BookingList, Bookings, answe
 from aaspire_mas.protocols.cnp import Awards, Calls, serve_calls
 from aaspire_mas.protocols.events import RELEASED, Events
 from aaspire_mas.protocols.planning import timing_of
-from aaspire_mas.protocols.quotes import QUOTE, QUOTING, READY, REQUEST, UNAVAILABLE, Quote
+from aaspire_mas.protocols.quotes import CANNOT_DO, QUOTE, QUOTING, READY, REQUEST, UNAVAILABLE, Quote
+
+from .resource import required_of
 
 TRANSPORTING = "Transporting"
 DOCKED = "Docked"                     # (no longer published: the leg's informConfirm says it)
@@ -171,7 +173,10 @@ class TransportAgent(Agent):
             return message.answer(b.NOT_UNDERSTOOD, [], b.PROVIDER)
         values, now = _values(message.elements), self.clock.now()
         in_service = [s for s in self.port.shuttles if s not in self.out]
-        if not in_service:
+        if required_of(message.elements) != TRANSPORTING:          # asked of every resource: not for it
+            quote = Quote(CANNOT_DO, self.address, self.address, valid_until=now + QUOTE_SECONDS,
+                          reasons=[f"{self.address} offers {TRANSPORTING} only"])
+        elif not in_service:
             quote = Quote(UNAVAILABLE, self.address, self.address, valid_until=now + QUOTE_SECONDS,
                           reasons=["no shuttle in service"])
         else:
@@ -197,6 +202,8 @@ class TransportAgent(Agent):
     async def propose(self, call: I40Message) -> I40Message | None:
         if b.expired(call, self.clock.now()):
             return None
+        if required_of(call.elements) != TRANSPORTING:              # asked of every resource: not for it
+            return call.answer(b.REFUSE, _reason(f"{self.address} offers {TRANSPORTING} only"), b.PROVIDER)
         values = _values(call.elements)
         unit = str(call.context.get("unit") or call.sender)
         to = str(values.get("To") or "")

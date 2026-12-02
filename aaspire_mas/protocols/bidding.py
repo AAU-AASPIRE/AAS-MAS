@@ -20,3 +20,7 @@ DONE, FAILED = "informConfirm", "failure"
 TYPES = (CALL, PROPOSAL, REFUSE, NOT_UNDERSTOOD, ACCEPT, REJECT, DONE, FAILED)
 REQUESTER, PROVIDER = "serviceRequester", "serviceProvider"           # the roles in a bidding
 
+# Every resource agent: a product asks them all, and each decides from its own model whether it can do
+# what is required (it answers with a quote or a proposal, or refuses with its reasons). Every resource
+# agent serves at least one key under ``cap/``, and answers a request that meets several of them once.
+EVERY_RESOURCE = "cap/**"

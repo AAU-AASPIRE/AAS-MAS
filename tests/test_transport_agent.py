@@ -46,6 +46,9 @@ def test_the_units_negotiate_their_stations_and_the_table_carries_them_without_a
         assert [d.step for d in u.history] == ["fill", "stopper", "cap", "inspect"]
         # they cost their plans with the table's own travel times (published by the transport agent)
         assert isinstance(u.planner.travel, TableTravel) and u.planner.travel.times
+        # they found the transport agent as they find a station: asked every resource agent for Transporting
+        carrier = [e for e in tracer.where(agent=u.address, kind="decision") if e.get("what") == "carrier"]
+        assert carrier and carrier[0]["chosen"] == "transport" and u.carrier == "transport"
         # and booked their legs there, as they booked their steps at the stations
         assert {bk.step for bk in legs if bk.unit == u.unit} >= {"to:fill", "to:stopper", "to:cap", "to:inspect"}
     found = measures(batch, t0, planned.transport.loaded_at)

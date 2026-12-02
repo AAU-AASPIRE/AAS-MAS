@@ -43,14 +43,14 @@ def start_resources(modules, **options):
             for name, env in modules.items()]
 
 
-def test_a_product_agent_finds_its_resources_by_capability_key(line):
+def test_a_product_agent_asks_every_resource_agent_and_each_decides_whether_it_can(line):
     modules, products, _ = line
 
     async def main():
         async with Runtime(tracer=MemoryTracer()) as runtime:
             for agent in start_resources(modules):
                 await agent.start()
-            vial = ProductAgent("vial-1", products["Vial2mLAAS"])           # no directory: keys
+            vial = ProductAgent("vial-1", products["Vial2mLAAS"])           # no directory: every resource agent
             await vial.start()
             await asyncio.wait_for(vial.finished.wait(), 600)
             interfaces = {json.loads(s.payload)["name"]: json.loads(s.payload)
@@ -60,7 +60,8 @@ def test_a_product_agent_finds_its_resources_by_capability_key(line):
     assert [(d.step, d.resource, d.outcome) for d in history] == [
         ("Filling", "FillingModuleAAS", "done"), ("Stoppering", "StopperingModuleAAS", "done"),
         ("Capping", "CappingModuleAAS", "done"), ("Inspection", "InspectionModuleAAS", "done")]
-    assert all(d.proposals == 1 and d.refusals == 0 for d in history)     # only those that offer it answered
+    # every module was asked; the one that can proposed, the others refused (each decided from its AAS)
+    assert all(d.proposals == 1 and d.refusals == len(modules) - 1 for d in history)
     assert interfaces["fillingmoduleaas"]["capabilities"] == ["cap/Filling/fillingmoduleaas"]
     assert {p["protocol"] for p in interfaces["fillingmoduleaas"]["protocols"]} >= {b.BIDDING, QUOTING, BOOKING}
 

@@ -111,7 +111,8 @@ class RecipeProduct(Agent):
                  previous: "RecipeProduct | None" = None, runtime=None):
         super().__init__(address, runtime)
         self.recipe, self.settings = recipe, settings or Settings()
-        self.graph = Graph(Task(s.id, [f"cap/**/{s.skill}/**"], [required(s.skill)], s.duration, s.after) for s in recipe)
+        # Each step asked of every resource agent: each decides itself whether it can do it.
+        self.graph = Graph(Task(s.id, [b.EVERY_RESOURCE], [required(s.skill)], s.duration, s.after) for s in recipe)
         self.unit = f"urn:uuid:{uuid.uuid4()}"
         self.released_at: float | None = None             # admitted: the release order of the priority key
         self.history: list[Done] = []
@@ -124,6 +125,7 @@ class RecipeProduct(Agent):
         self.shuttle: int | None = None                   # carried by the table: its shuttle
         self.docked_at: str | None = None                 # the station its shuttle holds it at (until its next leg)
         self.shuttle_out = False                          # its shuttle went out of service
+        self.carrier = self.settings.transport            # the transport agent that carries it (found at start)
         self.planner = Planner(self, self.settings.horizon, self.settings.answer_seconds, policy=self.settings.policy,
                                travel=self.settings.travel, position=lambda: self.at, carrier=self.settings.transport)
         self.events = Events(self)
@@ -149,9 +151,11 @@ class RecipeProduct(Agent):
     async def prepare(self) -> None:
         if self.released_at is None:
             self.released_at = self.clock.now()
-        if self.settings.transport:                       # the table's travel times, for its plans
-            found = await self.runtime.transport.latest(f"transport/{self.settings.transport}/travel")
-            if found:
+        if self.settings.transport:                       # who carries it: asked of every resource agent
+            self.carrier = await self._find_carrier()
+            self.planner.carrier = self.carrier
+            found = await self.runtime.transport.latest(f"transport/{self.carrier}/travel")
+            if found:                                     # the table's travel times, for its plans
                 self.planner.travel = TableTravel.from_json(found[0].payload, self.settings.travel)
 
     async def setup(self) -> None:
@@ -374,13 +378,18 @@ class RecipeProduct(Agent):
         with self.correlated(step=f"to {to}"):
             asked = clock.monotonic()
             while True:
-                round_ = await initiator.call(elements, to=[settings.transport], seconds=settings.answer_seconds)
-                if round_.proposals:
+                # Asked of every resource agent; only the transport agent it booked with is taken.
+                round_ = await initiator.call(elements, key=b.EVERY_RESOURCE, seconds=settings.answer_seconds)
+                mine = [p for p in round_.proposals if p.sender == self.carrier]
+                await round_.reject(only=[p for p in round_.proposals if p.sender != self.carrier])
+                if mine:
                     break
-                if not round_.busy or clock.monotonic() - asked > settings.step_seconds or self.quarantined:
-                    return self._not_carried(to, _why(round_.refusals) or "no proposal")
+                refused = [r for r in round_.refusals if r.sender == self.carrier]
+                busy = any(e.get("idShort") == "Busy" for r in refused for e in r.elements)
+                if not busy or clock.monotonic() - asked > settings.step_seconds or self.quarantined:
+                    return self._not_carried(to, _why(refused) or "no proposal from the transport agent")
                 await clock.sleep(settings.again_seconds)
-            proposal = round_.proposals[0]
+            proposal = mine[0]
             offer = {e.get("idShort"): e.get("value") for c in proposal.elements for e in c.get("value") or []}
             self.shuttle = int(offer["Shuttle"]) if offer.get("Shuttle") is not None else self.shuttle
             self.docked_at = None
@@ -394,6 +403,19 @@ class RecipeProduct(Agent):
             self.at = slot.station or self.at
         self.trace("transport", event="carried", to=to, shuttle=self.shuttle)
         return True
+
+    async def _find_carrier(self) -> str | None:
+        """The transport agent: a quote for Transporting asked of every resource agent, the one that can
+        (the named one, ``Settings.transport``, if none answers)."""
+        task = Task("transport", [b.EVERY_RESOURCE], [required(TRANSPORTING)])
+        for _ in range(3):
+            quotes = [q for q in await self.planner.quotes(task, self.clock.now(), self.priority) if q.doable]
+            if quotes:
+                self.decide("carrier", quotes[0].agent, alternatives=[q.agent for q in quotes],
+                            criteria="quoted Transporting (asked of every resource agent)")
+                return quotes[0].agent
+            await self.clock.sleep(self.settings.again_seconds)
+        return self.settings.transport
 
     def _not_carried(self, to: str, why: str) -> bool:
         self.trace("transport", event="not carried", to=to, why=why)

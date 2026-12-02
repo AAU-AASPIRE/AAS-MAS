@@ -257,13 +257,14 @@ class Order(OneShot):
 
     def keys(self, required: dict, planning: bool = False) -> list[str]:
         """Where to call for a capability when the agent has no directory of resources: every resource
-        serving the capability's key (a narrower class's too); with ``planning``, every one that can plan
-        a skill for it (asked only when nobody offers it, built or described)."""
+        agent (``cap/**``), each of which decides from its own AAS whether it can (a proposal) or not (a
+        refusal with its reasons); with ``planning``, every one that can plan a skill for it (asked only
+        when nobody offers it, built or described)."""
         from .aas import at, meanings
         name = next(iter(meanings(at(required, "Capability"))), "").rsplit("/", 1)[-1]
         if planning:
             return ["planning/*"] if name and name not in ("Receiving", "Releasing", "Transporting", "Buffering") else []
-        return [f"cap/**/{name}/**"] if name else []
+        return [i40.EVERY_RESOURCE] if name else []       # every resource agent: each decides if it can
 
     async def call(self, required: dict, resources: list[str] | None, keys: list[str] | None = None) -> Round:
         """One call for proposals: to the resources named, or (none named) to those serving ``keys``."""
