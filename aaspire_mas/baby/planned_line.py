@@ -70,11 +70,13 @@ def layout(table: str):
 
 def routes_for(found) -> str:
     """The route layout made for this table (a ``Layout``, as the PMC says it is): its name. ValueError
-    if there is none, or more than one."""
+    if there is none, or more than one. A layout marked ``variant`` (a policy to compare) is taken only
+    when it is named (``--table``)."""
     from planar.planned import table_of
     table = (found.cols, found.rows, frozenset(found.holes))
     names = sorted(p.stem for p in _routes_dir().glob("*.json")
-                   if "table" in (spec := json.loads(p.read_text(encoding="utf-8"))) and table_of(spec) == table)
+                   if "table" in (spec := json.loads(p.read_text(encoding="utf-8"))) and table_of(spec) == table
+                   and not spec.get("variant"))
     if len(names) != 1:
         missing = ", ".join(map(str, sorted(found.holes))) or "none"
         raise ValueError(f"{'no' if not names else 'more than one'} route layout for a table of {found.cols} x "
