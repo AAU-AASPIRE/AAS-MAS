@@ -16,8 +16,8 @@ no bill of processes and no matching). Each round:
    step that fails is planned again without that resource (``retries`` times).
 
 **Carried by the planar table** (``Settings.transport``: its transport agent, ``transport_agent.py``), a
-resource like the stations: the unit costs its plans with the table's travel times (its published price
-list, ``TableTravel``); it books each step's leg there beside the step (``Planner(carrier=...)``); when the
+resource like the stations: the unit costs its plans with the table's travel times (published by the
+transport agent, ``TableTravel``: the quickest way between two stations, with slack); it books each step's leg there beside the step (``Planner(carrier=...)``); when the
 step is due it confirms both, then **calls for proposals for the leg** (binding, to the station's agent),
 accepts the transport agent's proposal (its shuttle: a free one on the first leg) and waits for the
 result: docked at the station (the shuttle holds it there until its next leg is accepted), or a failure

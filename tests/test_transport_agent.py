@@ -44,7 +44,7 @@ def test_the_units_negotiate_their_stations_and_the_table_carries_them_without_a
         assert [t for t in carried if t not in ("wait", "Outfeed")] == [e["resource"] for e in accepted]
         assert carried[-1] == "Outfeed"                                     # unloaded at the end
         assert [d.step for d in u.history] == ["fill", "stopper", "cap", "inspect"]
-        # they cost their plans with the table's own travel times (its price list)
+        # they cost their plans with the table's own travel times (published by the transport agent)
         assert isinstance(u.planner.travel, TableTravel) and u.planner.travel.times
         # and booked their legs there, as they booked their steps at the stations
         assert {bk.step for bk in legs if bk.unit == u.unit} >= {"to:fill", "to:stopper", "to:cap", "to:inspect"}

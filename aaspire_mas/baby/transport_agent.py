@@ -11,8 +11,9 @@ A product agent asks it as it asks a station:
 | call for proposals (binding) | the leg due: to a station (``To``: its agent), to a waiting place (``wait``) or off the line (``Outfeed``), with the station's booked start and the unit's priority | a **proposal** naming the unit's shuttle (a free one on its first leg, the one nearest the Infeed's dock); a **refusal**: no shuttle free (busy: ask again), the unit's shuttle out of service, the station blocked |
 | accept | | the shuttle sets off (from the station it was held at, if any), routed among the others by priority; **informConfirm** when it is docked at the station (or waiting, or unloaded at the Outfeed), **failure** if it cannot get there |
 
-Its published price list (``transport/<name>/travel``, kept): the travel times between the stations
-(``TableTravel``), so a unit can cost its plans without asking for every pair. A unit released
+It publishes the travel times between the stations (``transport/<name>/travel``, kept; ``TableTravel``): each
+the quickest way in time from one dock to the other, routed alone on the route graph with its turns (a
+shortest path, as Dijkstra's), with slack; a unit costs its plans with them without asking for every pair. A unit released
 (``Released``) gives its shuttle back. Events: ``ShuttleFault`` (``unit``, ``shuttle``) when a shuttle goes
 out of service, ``StationBlocked`` when one stands on a station's dock for good.
 
