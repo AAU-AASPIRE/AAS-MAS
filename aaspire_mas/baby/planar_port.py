@@ -187,7 +187,8 @@ class CoordinatedTablePort:
     def __init__(self, layout, route_spec, driver, end: str = "Infeed", slack: float = 1.3, slack_s: float = 1.0,
                  speed: float = 0.5, accel: float = 2.0, paths: str = "auto", window_s: float = 5.0,
                  replan_s: float = 1.0, stable_s: float = 0.5, simple: bool = False, joint: bool = False,
-                 joint_nodes: int = 60, visits: bool = False):
+                 joint_nodes: int = 60, visits: bool = False, keep_clear: bool = False, keep_s: float = 0.0,
+                 lookahead: bool = False, home_rz: float | None = None):
         import threading
         from planar.coordinator import Coordinator, Pose
         self._Pose = Pose
@@ -204,7 +205,8 @@ class CoordinatedTablePort:
             from planar.windowed import WindowedTable
             self.coord = WindowedTable(self.graph, driver, timing=Timing(speed=speed, accel=accel),
                                        window_s=window_s, replan_s=replan_s, stable_s=stable_s, simple=simple,
-                                       joint=joint, joint_nodes=joint_nodes)
+                                       joint=joint, joint_nodes=joint_nodes, keep_clear=keep_clear,
+                                       keep_s=keep_s)
             self.coord.priority = lambda x: (self._due(x), self.priority[x], x)    # the port's own order
         elif paths == "coordinator":
             self.coord = Coordinator(driver, threading.RLock(), clock=lambda: self._now, plan_timeout=0.3,
@@ -213,6 +215,11 @@ class CoordinatedTablePort:
             raise ValueError(f"paths: auto, coordinator or windowed, not {paths}")
         self.paths = paths
         self.visits = visits and paths == "windowed"
+        # lookahead: sent to a place that does not say how to be turned there (the Infeed, the Outfeed, a
+        # buffer, home), turned as its next station wants (the planner turns it on the way, where it costs
+        # least); home_rz: so turned at home (deg: as the first station of a trip wants, say)
+        self.lookahead = lookahead and paths == "windowed"
+        self.home_rz = home_rz
         self.visiting: dict[int, str] = {}     # shuttle: the station it is on its way to (``visits``)
         self.shuttles = sorted(driver.read())
         self.t0 = 0.0
@@ -417,11 +424,11 @@ class CoordinatedTablePort:
                  and self.legs[s][0][1] == station]
         first = min(nexts, key=lambda s: (self._due(s), self.priority[s], s))
         if first == x and not self._taken(dock, x):
-            self._send(x, dock, self.graph.stations[station].rz, t)
+            self._send(x, dock, self.graph.stations[station].rz, t, heading=self._next_rz(x))
             return
         place = self._up_to(chain, here, x, first=1)    # into the queue (not the dock: not its turn)
         if place is not None:
-            self._send(x, place, self.graph.stations[station].rz, t)
+            self._send(x, place, self.graph.stations[station].rz, t, heading=self._next_rz(x))
 
     def _wait_off(self, x, t):
         """A leg to a waiting place: to the free buffer nearest where it is (where it is, if it is on one or
@@ -435,7 +442,7 @@ class CoordinatedTablePort:
             return
         r = self.driver.read()[x]
         best = min(free, key=lambda b: abs(self.buffers[b][0] - r.x) + abs(self.buffers[b][1] - r.y))
-        self._send(x, best, None, t)
+        self._send(x, best, None, t, heading=self._next_rz(x))
 
     def _out_of_the_way(self, x, t):
         """Waiting on a station's dock that another shuttle is to go to next: to the free buffer slot
@@ -455,7 +462,7 @@ class CoordinatedTablePort:
         if not free:
             return
         best = min(free, key=lambda b: abs(self.buffers[b][0] - nxt.x) + abs(self.buffers[b][1] - nxt.y))
-        self._send(x, best, None, t)
+        self._send(x, best, None, t, heading=self.graph.stations[self.legs[x][0][1]].rz)
 
     def _dwell(self, x, t):
         since, (key, station, earliest, duration, hold) = self.docked[x]
@@ -477,7 +484,7 @@ class CoordinatedTablePort:
         chain = self._chain(self.end)
         place = self._up_to(chain, self.at.get(x), x, first=0)
         if place is not None:
-            self._send(x, place, self.graph.stations[self.end].rz, t)
+            self._send(x, place, self.graph.stations[self.end].rz, t, heading=self.home_rz)
 
     def _up_to(self, chain, here, x, first):
         """In ``chain`` (a dock, then its queue), the place nearest the dock (from ``first`` on) that ``x``
@@ -491,7 +498,15 @@ class CoordinatedTablePort:
             best = i
         return None if best is None else chain[best]
 
-    def _send(self, x, place, rz_deg, t, visit=None):
+    def _next_rz(self, x, after=0):
+        """The way the shuttle's next station after its leg ``after`` wants it turned (deg), or None."""
+        for leg in self.legs[x][after + 1:]:
+            st = self.graph.stations.get(leg[1])
+            if st is not None:
+                return st.rz
+        return None
+
+    def _send(self, x, place, rz_deg, t, visit=None, heading=None):
         if t < self.retry_at.get(x, 0.0):
             return
         p = self.graph.places[place] if place in self.graph.places else _At(*self.buffers[place])
@@ -523,6 +538,8 @@ class CoordinatedTablePort:
             aside = [self.graph.place_at(bx, by) for bx, by in self.buffers.values()]
             error = self.coord.visit(x, self._chain(visit), finished, aside=[a for a in aside if a])
             self.visiting[x] = visit
+        elif self.lookahead and heading is not None:
+            error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished, heading=heading)
         else:
             error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished)
         if getattr(error, "value", error):
