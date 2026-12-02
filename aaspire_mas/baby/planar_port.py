@@ -176,6 +176,10 @@ class CoordinatedTablePort:
     * its legs done, home: into the end station's queue (the Infeed's), the free place nearest its dock,
       moving up as places ahead free, never past another.
 
+    With ``visits`` (the windowed planner only) a station visit is one goal: the dock by way of the
+    queue, the same rules applied by the planner at each re-plan (``WindowedTable.visit``), so a shuttle
+    moving up a queue is routed on as soon as the place ahead frees instead of stopping at each place.
+
     The times it gives back are estimates from the route graph (``travel``), with slack: nothing is held
     to them. Events, as ``PlannedTable``'s: (time, shuttle, what, station).
     """
@@ -183,7 +187,7 @@ class CoordinatedTablePort:
     def __init__(self, layout, route_spec, driver, end: str = "Infeed", slack: float = 1.3, slack_s: float = 1.0,
                  speed: float = 0.5, accel: float = 2.0, paths: str = "auto", window_s: float = 5.0,
                  replan_s: float = 1.0, stable_s: float = 0.5, simple: bool = False, joint: bool = False,
-                 joint_nodes: int = 60):
+                 joint_nodes: int = 60, visits: bool = False):
         import threading
         from planar.coordinator import Coordinator, Pose
         self._Pose = Pose
@@ -208,6 +212,8 @@ class CoordinatedTablePort:
         else:
             raise ValueError(f"paths: auto, coordinator or windowed, not {paths}")
         self.paths = paths
+        self.visits = visits and paths == "windowed"
+        self.visiting: dict[int, str] = {}     # shuttle: the station it is on its way to (``visits``)
         self.shuttles = sorted(driver.read())
         self.t0 = 0.0
         self.events: list[tuple] = []
@@ -262,6 +268,9 @@ class CoordinatedTablePort:
             return []
         self.legs[shuttle] = [list(leg) for leg in legs]
         self.waiting[shuttle] = False
+        going = self.visiting.get(shuttle)
+        if going is not None and (not self.legs[shuttle] or self.legs[shuttle][0][1] != going):
+            self._cancel(shuttle)                  # on its way to a station it is no longer to go to next
         if shuttle in self.docked:                 # held at a station it is not to finish at: let go
             self._leave(shuttle, now - self.t0, abandoned=True)
         return self._schedule(shuttle, now - self.t0)
@@ -334,6 +343,8 @@ class CoordinatedTablePort:
             since = self._faulted.setdefault(x, t)
             if r.state == "off" or t - since > OUT_AFTER_S:
                 self.out.add(x)
+                if x in self.visiting:
+                    self._cancel(x)
                 self.moving.pop(x, None)
                 self.docked.pop(x, None)
                 self.legs[x] = []
@@ -348,8 +359,26 @@ class CoordinatedTablePort:
         return [] if st is None else [st.dock, *st.queue]
 
     def _taken(self, place: str, but: int | None = None) -> bool:
-        return any(p == place for x, p in self.moving.items() if x != but) or \
+        return any(self._going_to(x) == place for x in self.moving if x != but) or \
             any(p == place for x, p in self.at.items() if x != but and x not in self.moving)
+
+    def _going_to(self, x):
+        """Where a moving shuttle is going: on a visit, where the planner has it go for now (by the port's
+        name: a buffer by its own)."""
+        if x not in self.visiting:
+            return self.moving[x]
+        target = self.coord.targets.get(x)
+        if target is None:
+            return self.moving[x]
+        p = self.graph.places[target]
+        return self._buffer_at(p.x, p.y) or target
+
+    def _cancel(self, x):
+        self.coord.cancel(x)
+        self.visiting.pop(x, None)
+        self.moving.pop(x, None)
+        r = self.driver.read()[x]
+        self.at[x] = self._where(r.x, r.y)
 
     def _due(self, x) -> float:
         return self.legs[x][0][2] if self.legs[x] else math.inf
@@ -365,6 +394,9 @@ class CoordinatedTablePort:
             self.docked[x] = (t, tuple(self.legs[x][0]))
             self.coord.pin(x, True)
             self.events.append((t, x, "arrived", station))
+            return
+        if self.visits:                            # one goal: the planner takes it up the queue
+            self._send(x, dock, self.graph.stations[station].rz, t, visit=station)
             return
         nexts = [s for s in self.shuttles if s not in self.docked and s not in self.out and self.legs[s]
                  and self.legs[s][0][1] == station]
@@ -444,7 +476,7 @@ class CoordinatedTablePort:
             best = i
         return None if best is None else chain[best]
 
-    def _send(self, x, place, rz_deg, t):
+    def _send(self, x, place, rz_deg, t, visit=None):
         if t < self.retry_at.get(x, 0.0):
             return
         p = self.graph.places[place] if place in self.graph.places else _At(*self.buffers[place])
@@ -464,6 +496,7 @@ class CoordinatedTablePort:
 
         def finished(ok, error, results, x=x, place=place):
             self.moving.pop(x, None)
+            self.visiting.pop(x, None)
             if ok:
                 self.at[x] = place
             else:
@@ -471,9 +504,15 @@ class CoordinatedTablePort:
                 self.at[x] = self._where(rd.x, rd.y)
                 self.retry_at[x] = self._now + 1.0        # not sent again at once
                 self.events.append((self._now, x, "fault", f"to {place}: {getattr(error, 'name', error)}"))
-        error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished)
+        if visit is not None:
+            aside = [self.graph.place_at(bx, by) for bx, by in self.buffers.values()]
+            error = self.coord.visit(x, self._chain(visit), finished, aside=[a for a in aside if a])
+            self.visiting[x] = visit
+        else:
+            error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished)
         if getattr(error, "value", error):
             self.moving.pop(x, None)
+            self.visiting.pop(x, None)
             self.events.append((t, x, "refused", f"to {place}: {getattr(error, 'name', error)}"))
             self.retry_at[x] = t + 1.0
             return
