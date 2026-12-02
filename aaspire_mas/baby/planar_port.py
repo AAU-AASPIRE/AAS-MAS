@@ -326,7 +326,7 @@ class CoordinatedTablePort:
                 continue
             if self.legs[x]:
                 self._onwards(x, t)
-                if x not in self.moving:
+                if x not in self.moving and x not in self.docked:   # (not one that has just docked)
                     self._out_of_the_way(x, t)
             else:
                 self._home(x, t)
