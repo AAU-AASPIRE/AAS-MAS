@@ -100,9 +100,11 @@ class Planned:
 
 async def start_planned(table: str = "lab", shuttles: int = 3, driver=None, rule: str = "state",
                         policy: str = "earliest-finish", settings: Settings | None = None,
-                        threaded: bool = False, motion: str = "coordinated", motion_options: dict | None = None) -> Planned:
+                        threaded: bool = False, motion: str = "coordinated", motion_options: dict | None = None,
+                        period: float = 0.05) -> Planned:
     """The line on the table: resource agents at the stations, the transport agent on the table (``driver``:
-    planar's simulated one by default, the shuttles in the Infeed's queue)."""
+    planar's simulated one by default, the shuttles in the Infeed's queue), ticking the table every ``period`` s
+    (shorter: each move sent sooner after the one before it ends; 20 ms about 2% quicker in simulation)."""
     from .planar_port import CoordinatedTablePort, PlannedTablePort
     spec = routes(table)
     at = poses(spec)
@@ -119,6 +121,7 @@ async def start_planned(table: str = "lab", shuttles: int = 3, driver=None, rule
     line = await start(resources={a: LAB_SKILLS[a] for a in agents}, stations={a: at[s] for a, s in agents.items()})
     transport = await line.supervisor.supervise(Child("transport", lambda previous: TransportAgent("transport", port, agents,
                                                                                          threaded=threaded,
+                                                                                         period=period,
                                                                                          previous=previous),
                                                       PERMANENT))
     steps = LAB_VIAL + ([LAB_INSPECT] if "inspector" in agents else [])
@@ -152,9 +155,10 @@ def measures(batch, t0: float, loaded_at: dict | None = None) -> dict:
 
 
 async def batch_run(table: str, units: int, shuttles: int, rule: str, policy: str, driver=None,
-                    paths: str = "auto") -> dict:
+                    paths: str = "auto", period: float = 0.05) -> dict:
     async with Runtime(tracer=MemoryTracer()) as runtime:
-        planned = await start_planned(table, shuttles, driver, rule, policy, motion_options={"paths": paths})
+        planned = await start_planned(table, shuttles, driver, rule, policy, motion_options={"paths": paths},
+                                      period=period)
         t0 = runtime.clock.now()
         batch = await order(planned.line, units, wip=shuttles, steps=planned.steps, settings=planned.settings)
         await batch.done.wait()
@@ -254,7 +258,7 @@ STALL_S = 120.0        # a live run with no step done and no shuttle docked for 
 
 
 async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str, driver, out: Path,
-                   gif: bool = False, limit_s: float = 900.0, paths: str = "auto") -> dict:
+                   gif: bool = False, limit_s: float = 900.0, paths: str = "auto", period: float = 0.05) -> dict:
     """The line on the agents' real clock with the table's live window (planar-controller's demo)."""
     import types
     import planar
@@ -263,7 +267,7 @@ async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str
     async with Runtime(tracer=MemoryTracer()) as runtime:
         clock = runtime.clock
         planned = await start_planned(table, shuttles, driver, rule, policy, threaded=True,
-                                      motion_options={"paths": paths})
+                                      motion_options={"paths": paths}, period=period)
         port = planned.port
         xids = {x: k + 1 for k, x in enumerate(port.shuttles)}
         view = demo.LiveView(port.graph, xids, types.SimpleNamespace(gif=gif))
@@ -338,6 +342,8 @@ def main(argv=None) -> int:
     p.add_argument("--driver", choices=("sim", "pmc"), default="sim",
                    help="sim: planar's simulated driver, in simulated time; pmc: Planar Motor's PMC, real time")
     p.add_argument("--pmc-ip", default="127.0.0.1")
+    p.add_argument("--period", type=float, default=0.05,
+                   help="s between the transport agent's ticks of the table (each reads every shuttle)")
     p.add_argument("--live", action="store_true", help="with --driver pmc: show it in a window as it goes")
     p.add_argument("--gif", action="store_true", help="with --live: save the window as live.gif")
     p.add_argument("--out", type=Path, default=Path("planned-line"))
@@ -396,16 +402,16 @@ def main(argv=None) -> int:
                 time.sleep(0.2)
             if args.live:
                 found = asyncio.run(live_run(args.table, args.units, args.shuttles, args.priority, args.policy, driver,
-                                             args.out, args.gif, paths=args.paths))
+                                             args.out, args.gif, paths=args.paths, period=args.period))
             else:
                 found = run(batch_run(args.table, args.units, args.shuttles, args.priority, args.policy, driver,
-                                      paths=args.paths))
+                                      paths=args.paths, period=args.period))
         finally:
             driver.close()                          # every pmclib program must (planar-controller's pmc-sim.ps1)
     else:
         args.table = "lab" if args.table == "auto" else args.table
-        found = run(batch_run(args.table, args.units, args.shuttles, args.priority, args.policy, paths=args.paths),
-                    SimClock())
+        found = run(batch_run(args.table, args.units, args.shuttles, args.priority, args.policy, paths=args.paths,
+                              period=args.period), SimClock())
     for u in found["units"]:
         print(f"{u['unit']:8} {u['filler']:9} open {u['open']:6.1f} s  waiting filled open {u['waiting filled open']:5.1f} s"
               f"  flow {u['flow']:6.1f} s")
