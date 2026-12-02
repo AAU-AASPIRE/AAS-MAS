@@ -182,7 +182,8 @@ class CoordinatedTablePort:
 
     def __init__(self, layout, route_spec, driver, end: str = "Infeed", slack: float = 1.3, slack_s: float = 1.0,
                  speed: float = 0.5, accel: float = 2.0, paths: str = "auto", window_s: float = 5.0,
-                 replan_s: float = 1.0, stable_s: float = 0.5, simple: bool = False):
+                 replan_s: float = 1.0, stable_s: float = 0.5, simple: bool = False, joint: bool = False,
+                 joint_nodes: int = 60):
         import threading
         from planar.coordinator import Coordinator, Pose
         self._Pose = Pose
@@ -198,7 +199,8 @@ class CoordinatedTablePort:
             from planar.planned import Timing
             from planar.windowed import WindowedTable
             self.coord = WindowedTable(self.graph, driver, timing=Timing(speed=speed, accel=accel),
-                                       window_s=window_s, replan_s=replan_s, stable_s=stable_s, simple=simple)
+                                       window_s=window_s, replan_s=replan_s, stable_s=stable_s, simple=simple,
+                                       joint=joint, joint_nodes=joint_nodes)
             self.coord.priority = lambda x: (self._due(x), self.priority[x], x)    # the port's own order
         elif paths == "coordinator":
             self.coord = Coordinator(driver, threading.RLock(), clock=lambda: self._now, plan_timeout=0.3,
