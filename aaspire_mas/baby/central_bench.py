@@ -97,9 +97,9 @@ class Central:
                 best = (found[0], o, found[1])
         return best
 
-    def drive(self, timelines, limit=600.0):
-        """The plan driven on the simulated table: {makespan (None: not all inspected), home, motions,
-        metres, collisions}."""
+    def drive(self, timelines, limit=600.0, tick=0.05):
+        """The plan driven on the simulated table, the executor ticked every ``tick`` s (the transport
+        agent's period): {makespan (None: not all inspected), home, motions, metres, collisions}."""
         driver = pb.driver_for(self.table, self.shuttles, 1.0)
         events = []
         ex = Executor(self.graph, driver, self.timing, lambda now, x, what, d="": events.append((now, x, what, d)))
@@ -107,7 +107,7 @@ class Central:
         t, metres = 0.0, 0.0
         last = {x: (r.x, r.y) for x, r in driver.read().items()}
         while t < limit:
-            t += 0.05
+            t += tick
             driver.advance(t)
             ex.tick(t)
             for x, r in driver.read().items():
