@@ -230,6 +230,180 @@ def replay(sh, speed=0.5, dt=0.01, limit=600.0):
     return sim.collisions, late
 
 
+PARK = [(540, 300), (660, 300), (660, 420)]    # the shuttles the run does not use, out of its way (mm)
+
+
+def _swept_by(sh):
+    """Every slot the run's moves and turns sweep."""
+    out = set()
+    for x, s in sh.items():
+        p = STARTS[x - 1]
+        for _, kind, arg, _ in s.log:
+            if kind == "move":
+                out |= _swept(p, arg)
+                p = arg
+            elif kind == "turn":
+                out |= _turn_cells(p)
+    return out
+
+
+class _Shown:
+    """What the live window reads of a table (as the line's port gives it): the stations' events, and each
+    shuttle's way ahead as the run has it."""
+
+    def __init__(self):
+        self.events, self.replans, self.timelines, self.ways = [], 0, {}, {}
+        self.executor = type("E", (), {"tracks": {}})()
+
+
+def live(sh, speed, out, ip="127.0.0.1", tick=0.01):
+    """The run on the PMC, in the live window. Set up first: every shuttle turned 90 where it stands (a
+    flyway centre: it must be), then all of them to the run's places by the PMC's own routing (the ones the
+    run does not use to ``PARK``). Then each shuttle's moves and turns in order, each sent at its time in
+    the run (or as soon as the one before it is done, if late), a station's step lasting its time from when
+    the shuttle is there. {makespan, latest (how late the latest command went, s), faults}."""
+    import pathlib
+    import sys
+    import time
+    import types
+    import matplotlib
+    matplotlib.use("TkAgg")
+    import planar
+    from aaspire_mas.baby import planned_line as pl
+    from planar.driver import DriverError
+    from planar.planned import RouteGraph
+    from planar.pmc_driver import PmcDriver
+    sys.path.insert(0, str(pathlib.Path(planar.__file__).resolve().parent.parent / "tools"))
+    if "--live" not in sys.argv:               # (the window's module picks its backend by that)
+        sys.argv.append("--live")
+    import demo_planned as demo
+    out = pathlib.Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    crossed = _swept_by(sh) & set().union(*[_foot(p) for p in PARK])
+    if crossed:
+        raise SystemExit(f"the parking places are in the run's way: {sorted(crossed)}")
+    d = PmcDriver(ip)
+    for attempt in range(3):
+        try:
+            d.connect()
+            break
+        except DriverError:
+            if attempt == 2:
+                raise
+            time.sleep(2.0)
+
+    def settle(ids, limit=60.0):
+        end = time.monotonic() + limit
+        time.sleep(0.3)
+        while time.monotonic() < end:
+            r = d.read()
+            if all(r[i].state == "idle" for i in ids):
+                return r
+            bad = [i for i in ids if r[i].state in ("fault", "off")]
+            if bad:
+                raise SystemExit(f"shuttles {bad} in a fault while setting up: {[r[i].detail for i in bad]}")
+            time.sleep(0.1)
+        raise SystemExit("the shuttles did not come to rest while setting up")
+
+    try:
+        r = d.read()
+        ids = sorted(r)
+        if len(ids) < len(sh) or len(ids) > len(sh) + len(PARK):
+            raise SystemExit(f"the PMC has {len(ids)} shuttles; the run needs {len(sh)} and parks at most {len(PARK)}")
+        lay = pl.layout(TABLE)
+        turn = [i for i in ids if abs(math.remainder(r[i].rz - math.radians(START_RZ), 2 * math.pi)) > 0.01]
+        off = [i for i in turn if lay.flyway_at(r[i].x, r[i].y) is None]
+        if off:
+            raise SystemExit(f"shuttles {off} are to be turned but are not on a flyway centre (the PMC turns "
+                             f"only there): bring them to one first")
+        print(f"setting up: {len(turn)} shuttles turned {START_RZ}, all brought to their places", flush=True)
+        for i in turn:
+            d.rotate(i, math.radians(START_RZ))
+        settle(ids)
+        targets = [(p[0] / 1000, p[1] / 1000) for p in STARTS[:len(sh)] + PARK[:len(ids) - len(sh)]]
+        d.auto_drive(ids, targets, 0.5, 2.0)
+        r = settle(ids, 90.0)
+        at = {}
+        for k in sh:
+            sx, sy = STARTS[k - 1]
+            xid = next((i for i in ids if abs(r[i].x * 1000 - sx) < 2 and abs(r[i].y * 1000 - sy) < 2), None)
+            if xid is None:
+                raise SystemExit(f"no shuttle came to {STARTS[k - 1]}")
+            at[k] = xid
+        print("the run's shuttles: " + ", ".join(f"{k} is xbot {x}" for k, x in at.items()), flush=True)
+        planned = max(e[0] + e[3] for s in sh.values() for e in s.log if e[2] == "Inspection")
+        inspections = sum(1 for s in sh.values() for e in s.log if e[2] == "Inspection")
+        graph = RouteGraph(lay, pl.routes(TABLE))
+        shown = _Shown()
+        view = demo.LiveView(graph, {at[k]: k for k in sh}, types.SimpleNamespace(gif=False))
+        todo = {k: list(s.log) for k, s in sh.items()}
+        busy = {k: 0.0 for k in sh}            # a command just sent: not idle yet in the PMC's reading
+        sent = {}                              # k: its last move or turn (sent again after an obstacle stop)
+        stops = []                             # (time, shuttle, what was stopped)
+        dwelling = {}                          # k: (station, until)
+        track_xy = {at[k]: [] for k in sh}
+        ends, latest = [], 0.0
+        t0 = time.monotonic()
+        while any(todo.values()) or dwelling:
+            now = time.monotonic() - t0
+            r = d.read()
+            for k in sh:
+                x = at[k]
+                track_xy[x].append((now, r[x].x * 1000, r[x].y * 1000))
+                if r[x].state == "fault" and "OBSTACLE" in r[x].detail and k in sent and now >= busy[k]:
+                    # stopped by the PMC (another too close): the stop cleared, the same command sent again
+                    # in a moment, as the executor does
+                    stops.append((round(now, 2), k, sent[k][1:3]))
+                    shown.events.append((now, x, "stopped", r[x].detail))
+                    d.stop(x)
+                    todo[k].insert(0, sent.pop(k))
+                    busy[k] = now + 0.3
+                    continue
+                if r[x].state in ("fault", "off"):
+                    raise SystemExit(f"shuttle {k} (xbot {x}): {r[x].state} {r[x].detail} at {now:.1f} s: stopped")
+                if k in dwelling and now >= dwelling[k][1]:
+                    station = dwelling.pop(k)[0]
+                    shown.events.append((now, x, "left", station))
+                    if station == "Inspection":
+                        ends.append(now)
+                if k in dwelling or not todo[k] or now < busy[k] or r[x].state != "idle":
+                    continue
+                when, kind, arg, dur = todo[k][0]
+                if now < when:
+                    continue
+                cmd = todo[k].pop(0)
+                if kind in ("move", "turn"):
+                    sent[k] = cmd
+                latest = max(latest, now - when)
+                if kind == "move":
+                    d.move(x, arg[0] / 1000, arg[1] / 1000, speed, 4 * speed)
+                    busy[k] = now + 0.05
+                elif kind == "turn":
+                    d.rotate(x, math.radians(arg))
+                    busy[k] = now + 0.05
+                else:
+                    dwelling[k] = (arg, now + dur)
+                    shown.events.append((now, x, "arrived", arg))
+            shown.ways = {at[k]: [(e[2][0], e[2][1]) for e in todo[k] if e[1] == "move"] for k in sh}
+            try:
+                view.update(now, shown, r, track_xy, [])
+            except Exception:                  # noqa: BLE001 (the window closed: the run goes on)
+                pass
+            time.sleep(tick)
+        makespan = max(ends) if len(ends) == inspections else None
+        outcome = (f"golden batch on the PMC: {len(ends)} of {inspections} inspected, makespan "
+                   f"{'-' if makespan is None else f'{makespan:.1f}'} s (planned {planned:.1f} s); "
+                   f"commands at most {latest:.2f} s late; {len(stops)} obstacle stops")
+        print(outcome, flush=True)
+        with open(out / "golden-live.json", "w", encoding="utf-8") as f:
+            json.dump({"makespan": makespan, "planned": planned, "latest": latest, "stops": stops, "shuttles": at,
+                       "events": shown.events, "tracks": {x: v[::5] for x, v in track_xy.items()}}, f)
+        view.finish(out, outcome=outcome)
+        return {"makespan": makespan, "latest": latest, "stops": stops}
+    finally:
+        d.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--shuttles", type=int, default=3, choices=range(1, 7))
@@ -237,6 +411,8 @@ def main():
     ap.add_argument("--speed", type=float, default=0.5, help="m/s (the acceleration 4 times that, per s)")
     ap.add_argument("--fillers", default=None, help="one per vial: 1 Filling, 2 Filling2 (alternating if not given)")
     ap.add_argument("--out", default=None, help="the run's commands (time, shuttle, what, where) as JSON")
+    ap.add_argument("--pmc", default=None, metavar="FOLDER",
+                    help="then run it on the PMC (127.0.0.1) in the live window; its record and figure in FOLDER")
     a = ap.parse_args()
     if a.fillers and len(a.fillers) < a.vials:
         ap.error("--fillers needs one digit per vial")
@@ -256,6 +432,10 @@ def main():
                        "commands": [{"t": t, "shuttle": x, "what": k, "arg": arg, "seconds": d}
                                     for t, x, k, arg, d in commands]}, f, indent=1)
         print(f"written to {a.out}")
+    if a.pmc:
+        if collisions:
+            raise SystemExit("not on the PMC: the run collides on the simulated table")
+        live(sh, a.speed, a.pmc)
 
 
 if __name__ == "__main__":
