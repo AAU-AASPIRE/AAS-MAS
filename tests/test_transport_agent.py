@@ -146,3 +146,39 @@ def test_by_default_the_windowed_planner_on_a_free_layout_and_the_coordinator_wh
     port = CoordinatedTablePort(layout("lab"), routes("lab"), SimDriver(layout("lab"), {1: (0.06, 0.18, 0.0)}),
                                 paths="coordinator")
     assert isinstance(port.coord, Coordinator)
+
+
+def test_calls_at_the_same_time_on_the_wall_clock_get_different_shuttles():
+    """On the wall clock the table answers on its thread, so calls for proposals overlap: two units
+    asking at once must not be promised the same free shuttle (seen live: three units, one shuttle)."""
+    import asyncio
+    import time
+    from aaspire_mas.baby.transport_agent import TransportAgent
+    from aaspire_mas.message import I40Message
+    from aaspire_mas.protocols import bidding as b
+    from aaspire_mas.baby.resource import required
+
+    class SlowTable:
+        shuttles = [1, 2, 3]
+
+        def idle(self, s):
+            time.sleep(0.05)                       # the table's answer takes a while (on its thread)
+            return True
+
+        def queue_rank(self, s):
+            return s
+
+    async def main():
+        async with Runtime():
+            agent = TransportAgent("transport", SlowTable(), {}, threaded=True)
+            calls = [I40Message(b.CALL, f"vial-{k}", "transport", f"c{k}",
+                                [required("Transporting"), {"modelType": "Property", "idShort": "To",
+                                                            "valueType": "xs:string", "value": "wait"}],
+                                b.REQUESTER, b.PROVIDER, reply_by=(agent.clock.now() + 60) * 1000)
+                     for k in range(3)]
+            for k, c in enumerate(calls):
+                c.context["unit"] = f"unit-{k}"
+            return await asyncio.gather(*(agent.propose(c) for c in calls)), agent
+    answers, agent = asyncio.run(main())
+    shuttles = [int(e["value"]) for a in answers for c in a.elements for e in c.get("value", []) if e.get("idShort") == "Shuttle"]
+    assert sorted(shuttles) == [1, 2, 3]

@@ -104,6 +104,7 @@ class TransportAgent(Agent):
         super().__init__(address, runtime)
         self.threaded = threaded
         self._lock = asyncio.Lock()
+        self._choosing = asyncio.Lock()              # a shuttle chosen and promised in one go (calls overlap)
         self.port, self.stations, self.period = port, dict(stations), period
         self.agents = {s: a for a, s in self.stations.items()}
         self.load_s, self.unload_s = load_s, unload_s
@@ -216,13 +217,16 @@ class TransportAgent(Agent):
         shuttle = self.units.get(unit)
         if shuttle is not None and shuttle in self.out:
             return call.answer(b.REFUSE, _reason(f"its shuttle {shuttle} is out of service"), b.PROVIDER)
-        if shuttle is None:
-            if station == OUTFEED:               # never loaded: nothing to carry off
-                return call.answer(b.REFUSE, _reason("it is on no shuttle"), b.PROVIDER)
-            shuttle = await self._free_shuttle(unit)
+        if shuttle is None and station == OUTFEED:     # never loaded: nothing to carry off
+            return call.answer(b.REFUSE, _reason("it is on no shuttle"), b.PROVIDER)
+        async with self._choosing:
+            # Chosen and promised (proposed) in one go: on the wall clock the table answers on its thread,
+            # and another call coming meanwhile must not be given the same free shuttle.
             if shuttle is None:
-                return call.answer(b.REFUSE, _reason("no shuttle free", busy=True), b.PROVIDER)
-        self.proposed[call.conversation] = (unit, shuttle, self.clock.now() + DECISION_SECONDS, values)
+                shuttle = await self._free_shuttle(unit)
+                if shuttle is None:
+                    return call.answer(b.REFUSE, _reason("no shuttle free", busy=True), b.PROVIDER)
+            self.proposed[call.conversation] = (unit, shuttle, self.clock.now() + DECISION_SECONDS, values)
         return call.answer(b.PROPOSAL, [{"modelType": "SubmodelElementCollection", "idShort": "Offer", "value": [
             _prop("Resource", self.address), _prop("Skill", TRANSPORTING), _prop("Shuttle", int(shuttle)),
             _prop("To", to)]}], b.PROVIDER)
