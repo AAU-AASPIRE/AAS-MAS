@@ -240,6 +240,7 @@ class CoordinatedTablePort:
         self.waiting: dict[int, bool] = {}     # at a waiting place, said so (a leg to ``wait``)
         self._times = None
         self.table = self                      # what the live window reads (events, replans, log)
+        self._coord_seen = 0                   # the planner's own events passed on so far
         self.timelines, self.executor = {}, _NoTracks()
 
     # the port ------------------------------------------------------------------------------------------
@@ -315,6 +316,7 @@ class CoordinatedTablePort:
         if self.simulated:
             self.driver.advance(t)
         self.coord.tick(t)
+        self._from_coord()
         self._out_of_service(t)
         for x in sorted(self.shuttles, key=lambda s: (self._due(s), self.priority[s], s)):
             if x in self.moving or x in self.out:
@@ -329,6 +331,19 @@ class CoordinatedTablePort:
             else:
                 self._home(x, t)
         return [((when if when is not None else t) + self.t0, x, what, d) for when, x, what, d in self.events[seen:]]
+
+    def _from_coord(self):
+        """The planner's and its executor's troubles passed on as the port's events (into the record and the
+        trace): a motion the PMC refused or stopped, a fault, a goal with no route (``unrouted``: not the
+        port's ``blocked``, which is a station blocked)."""
+        found = getattr(self.coord, "events", None)
+        if not isinstance(found, list):
+            return
+        for e in found[self._coord_seen:]:
+            if len(e) == 4 and e[2] in ("refused", "fault", "stopped", "blocked"):
+                when, x, what, detail = e
+                self.events.append((when, x, "unrouted" if what == "blocked" else what, f"table: {detail}"))
+        self._coord_seen = len(found)
 
     def _out_of_service(self, t):
         """A shuttle switched off (an accident), or in a fault that stays (not an obstacle stop, which is
