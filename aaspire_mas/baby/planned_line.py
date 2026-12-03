@@ -89,6 +89,59 @@ def poses(spec: dict) -> dict[str, tuple[float, float, float]]:
     return {name: tuple(float(v or 0.0) for v in st["dock"]) for name, st in spec["stations"].items()}
 
 
+def start_heading(spec: dict) -> float | None:
+    """The way the shuttles face at the start (degrees): as the stations of the line's first step want them
+    (the fillers': both 90), so the first trip needs no turn; None where they differ or say nothing."""
+    skill = LAB_VIAL[0].skill
+    stations = {AGENTS[a] for a, skills in LAB_SKILLS.items() if a in AGENTS and any(k.name == skill for k in skills)}
+    rzs = {spec["stations"][s]["dock"][2] for s in stations if s in spec["stations"]}
+    return float(rzs.pop()) if len(rzs) == 1 and None not in rzs else None
+
+
+def arrange(driver, spec: dict, ids: list, settle_s: float = 90.0) -> None:
+    """Before a live run, with the PMC's own auto routing: every shuttle turned to face the first station
+    (``start_heading``), then all of them to the Infeed's dock and queue. The PMC turns a shuttle only on a
+    flyway's centre: those to be turned are first brought, all together, each to a centre of its own."""
+    import time
+    from planar.planned import layout_of
+    lay = layout_of(spec)
+
+    def settle(limit):
+        end = time.monotonic() + limit
+        time.sleep(0.3)
+        while time.monotonic() < end:
+            r = driver.read()
+            if all(r[i].state == "idle" for i in ids):
+                return r
+            bad = [i for i in ids if r[i].state in ("fault", "off")]
+            if bad:
+                raise SystemExit(f"shuttles {bad} in a fault while setting up: {[r[i].detail for i in bad]}")
+            time.sleep(0.1)
+        raise SystemExit("the shuttles did not come to rest while setting up")
+
+    infeed = spec["stations"]["Infeed"]
+    places = [infeed["dock"][:2]] + infeed.get("queue", [])
+    if len(places) < len(ids):
+        raise SystemExit(f"the Infeed's dock and queue hold {len(places)} shuttles; there are {len(ids)}")
+    rz = start_heading(spec)
+    r = driver.read()
+    turn = [] if rz is None else [i for i in ids if abs(math.remainder(r[i].rz - math.radians(rz), 2 * math.pi)) > 0.01]
+    if turn:
+        dock = (infeed["dock"][0] / 1000, infeed["dock"][1] / 1000)
+        centres = sorted((lay.flyway_center(f) for f in lay.flyways), key=lambda c: math.dist(c, dock))
+        if len(centres) < len(ids):
+            raise SystemExit(f"{len(ids)} shuttles to turn, {len(centres)} flyway centres to turn them on")
+        print(f"setting up: {len(turn)} shuttles turned {rz:g} on flyway centres", flush=True)
+        driver.auto_drive(ids, centres[:len(ids)], 0.5, 2.0)
+        r = settle(settle_s)
+        for i in turn:
+            driver.rotate(i, math.radians(rz))
+        settle(settle_s)
+    print(f"setting up: {len(ids)} shuttles to the Infeed's dock and queue", flush=True)
+    driver.auto_drive(ids, [(p[0] / 1000, p[1] / 1000) for p in places[:len(ids)]], 0.5, 2.0)
+    settle(settle_s)
+
+
 @dataclass
 class Planned:
     line: object
@@ -391,15 +444,7 @@ def main(argv=None) -> int:
                                  f"the one for it: {routes_for(found_table)}")
             print(f"the PMC's table: {found_table.cols} x {found_table.rows} flyways, missing: "
                   f"{sorted(found_table.holes) or 'none'}; the route layout: {args.table}", flush=True)
-            spec = routes(args.table)
-            infeed = spec["stations"]["Infeed"]
-            places = [infeed["dock"][:2]] + infeed.get("queue", [])
-            ids = sorted(driver.read())[:args.shuttles]
-            driver.auto_drive(ids, [(p[0] / 1000, p[1] / 1000) for p in places[:args.shuttles]], 0.5, 2.0)
-            import time
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and not all(driver.read()[i].state == "idle" for i in ids):
-                time.sleep(0.2)
+            arrange(driver, routes(args.table), sorted(driver.read())[:args.shuttles])
             if args.live:
                 found = asyncio.run(live_run(args.table, args.units, args.shuttles, args.priority, args.policy, driver,
                                              args.out, args.gif, paths=args.paths, period=args.period))

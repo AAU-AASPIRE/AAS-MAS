@@ -182,3 +182,41 @@ def test_calls_at_the_same_time_on_the_wall_clock_get_different_shuttles():
     answers, agent = asyncio.run(main())
     shuttles = [int(e["value"]) for a in answers for c in a.elements for e in c.get("value", []) if e.get("idShort") == "Shuttle"]
     assert sorted(shuttles) == [1, 2, 3]
+
+
+def test_before_a_live_run_the_shuttles_are_turned_to_the_first_station_and_brought_to_the_infeed():
+    """With the PMC's auto routing: those not turned as the fillers want (90) brought each to a flyway centre
+    of its own, turned there, then all to the Infeed's dock and queue; already turned: only the last."""
+    import math
+    from types import SimpleNamespace
+    from aaspire_mas.baby.planned_line import arrange, routes, start_heading
+    spec = routes("sim-full-centred-straight")
+    assert start_heading(spec) == 90.0
+
+    class Pmc:
+        def __init__(self, rz):
+            self.at = {x: SimpleNamespace(x=0.06 + 0.12 * x, y=0.06, rz=math.radians(rz), state="idle", detail="")
+                       for x in range(1, 4)}
+            self.calls = []
+
+        def read(self):
+            return self.at
+
+        def auto_drive(self, xids, targets, speed, accel):
+            self.calls.append(("auto", tuple(xids), tuple((round(x * 1000), round(y * 1000)) for x, y in targets)))
+
+        def rotate(self, xid, rz):
+            self.calls.append(("rotate", xid, round(math.degrees(rz))))
+            self.at[xid].rz = rz
+
+    pmc = Pmc(-90)
+    arrange(pmc, spec, [1, 2, 3], settle_s=1.0)
+    first, *turns, last = pmc.calls
+    centres = first[2]
+    assert first[0] == "auto" and len(set(centres)) == 3
+    assert all(x % 240 == 120 and y % 240 == 120 for x, y in centres)          # flyway centres
+    assert sorted(turns) == [("rotate", x, 90) for x in (1, 2, 3)]
+    assert last == ("auto", (1, 2, 3), ((60, 180), (60, 60), (180, 60)))        # the Infeed's dock and queue
+    pmc = Pmc(90)
+    arrange(pmc, spec, [1, 2, 3], settle_s=1.0)
+    assert pmc.calls == [("auto", (1, 2, 3), ((60, 180), (60, 60), (180, 60)))]
