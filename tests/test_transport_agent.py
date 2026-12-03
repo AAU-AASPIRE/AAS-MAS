@@ -304,6 +304,41 @@ def test_before_a_live_run_the_shuttles_are_turned_to_the_first_station_and_brou
     assert pmc.calls == [("auto", (1, 2, 3), ((60, 180), (60, 60), (180, 60)))]
 
 
+def test_a_leg_whose_booking_its_unit_gives_back_is_stopped_where_its_shuttle_is():
+    """The user, 3 Dec: a unit whose shuttle waits for the station it booked (Filling2, taken) while another
+    that can do the step is free chooses again. It gives its leg's booking back: the transport agent stops
+    the leg (the shuttle stays where it is) and the leg fails, saying why, so the unit plans again."""
+    import asyncio
+    from aaspire_mas.baby.transport_agent import TransportAgent
+    from aaspire_mas.message import I40Message
+    from aaspire_mas.protocols.bookings import BOOKING, CANCEL, CANCELLED
+
+    class Table:
+        shuttles = [3]
+        rerouted = []
+
+        def reroute(self, shuttle, legs, end, now):
+            self.rerouted.append((shuttle, list(legs)))
+            return []
+
+    async def main():
+        async with Runtime():
+            table = Table()
+            agent = TransportAgent("transport", table, {})
+            booking, _ = agent.bookings.book("unit-1", "vial-1", "to fill", 0.0, 5.0, 0.0, tentative=False)
+            agent.bookings.mark("unit-1", "to fill", "started")
+            ended = asyncio.get_running_loop().create_future()
+            agent.legs["unit-1"], agent.units["unit-1"] = ("Filling2", ended), 3
+            agent.performing["unit-1"] = (None, "Filling2", "to fill")
+            await agent.booking(I40Message(CANCEL, "vial-1", "transport", "c", [
+                {"modelType": "Property", "idShort": "BookingId", "valueType": "xs:string", "value": booking.id}],
+                protocol=BOOKING))
+            with pytest.raises(Exception, match="gave the leg back"):
+                await ended
+            return table.rerouted, booking.state
+    assert asyncio.run(main()) == ([(3, [])], CANCELLED)
+
+
 def test_a_shuttle_s_go_counts_only_while_it_is_docked():
     """A unit that chose again (its leg given back) is not docked when it asks for its next leg; the go that
     comes with that leg must not stay, or the shuttle would leave its next station at once, the step not done."""

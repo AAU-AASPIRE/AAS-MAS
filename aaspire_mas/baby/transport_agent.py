@@ -32,7 +32,8 @@ from aaspire_mas import Agent, Cyclic, Periodic
 from aaspire_mas.agent import NOTHING
 from aaspire_mas.message import I40Message
 from aaspire_mas.protocols import bidding as b
-from aaspire_mas.protocols.bookings import BOOKING, BookingList, Bookings, answer as booking_answer
+from aaspire_mas.protocols.bookings import (BOOKING, CANCEL, BookingList, Bookings, answer as booking_answer,
+                                            values_of as booking_values)
 from aaspire_mas.protocols.cnp import Awards, Calls, serve_calls
 from aaspire_mas.protocols.events import RELEASED, Events
 from aaspire_mas.protocols.planning import timing_of
@@ -44,6 +45,7 @@ TRANSPORTING = "Transporting"
 DOCKED = "Docked"                     # (no longer published: the leg's informConfirm says it)
 SHUTTLE_FAULT = "ShuttleFault"        # a unit's shuttle is out of service: its unit cannot go on
 STATION_BLOCKED = "StationBlocked"    # a shuttle out of service stands on a station's dock: no one can dock there
+LEG_HELD_UP = "LegHeldUp"             # a unit's shuttle waits to get into the station of its leg (its dock taken)
 INFEED, OUTFEED, WAIT = "Infeed", "Outfeed", "wait"
 QUOTE_SECONDS = 60.0
 DECISION_SECONDS = 60.0
@@ -118,6 +120,7 @@ class TransportAgent(Agent):
         self.first_start: dict[str, float] = {}      # not loaded yet: its first station's booked start
         self.bookings = BookingList()
         self.performing: dict[str, tuple[I40Message, str, str]] = {}   # unit: (its leg's accept, station, step)
+        self.held: set[str] = set()                                       # units whose shuttle is held up (said)
         self._resume: dict[str, tuple[I40Message, str, str]] = {}
         if previous is not None:                     # restarted after a crash: what it carried, it carries still
             self.units, self.loaded, self.loaded_at = previous.units, previous.loaded, previous.loaded_at
@@ -146,7 +149,7 @@ class TransportAgent(Agent):
         await serve_calls(self, self.key())
         self._released = await self.events.subscribe(RELEASED, history=False)
         self.publishes(f"transport/{self.address}/travel", f"events/{SHUTTLE_FAULT}/{self.address}",
-                       f"events/{STATION_BLOCKED}/{self.address}")
+                       f"events/{STATION_BLOCKED}/{self.address}", f"events/{LEG_HELD_UP}/{self.address}")
         await self.runtime.transport.publish(f"transport/{self.address}/travel", json.dumps(self.port.travel()).encode(),
                                              keep=True, history=1)
         for unit, (accept, station, step) in self._resume.items():   # the table carries them on meanwhile
@@ -196,7 +199,13 @@ class TransportAgent(Agent):
 
     async def booking(self, message: I40Message) -> I40Message:
         """A leg booked like a step at a station, but legs do not conflict: each unit has its shuttle (the
-        shuttles are the WIP limit), and the table routes them among each other."""
+        shuttles are the WIP limit), and the table routes them among each other. A leg under way whose booking
+        its unit gives back (it chose another station while its shuttle waited) is stopped: its shuttle stays
+        where it is, the leg fails with the reason, and the unit asks for its next leg."""
+        if message.type == CANCEL:
+            booking = self.bookings.bookings.get(str(booking_values(message.elements).get("BookingId")))
+            if booking is not None and self.performing.get(booking.unit, (None, None, None))[2] == booking.step:
+                await self._give_back(booking.unit)
         found = booking_answer(self.bookings, message, self.clock.now())
         for element in found.elements:
             if element.get("idShort") == "Conflicts":
@@ -285,6 +294,16 @@ class TransportAgent(Agent):
         self.trace("table", event="leg", unit=unit, shuttle=shuttle, to=to, station=station)
         return await self._there(unit, station, step)
 
+    async def _give_back(self, unit: str) -> None:
+        """The unit's leg under way stopped, where its shuttle is (not if it has just got there)."""
+        target, ended = self.legs.get(unit, (None, None))
+        shuttle = self.units.get(unit)
+        if ended is None or ended.done() or shuttle is None:
+            return
+        await self._table(self.port.reroute, shuttle, [], INFEED, self.clock.now())
+        self.trace("table", event="given back", shuttle=shuttle, station=target, unit=unit)
+        self._end(unit, error="its unit gave the leg back (it chose again)")
+
     async def _there(self, unit: str, station: str, step: str) -> list[dict]:
         """Until the unit's leg has ended: its result (raises if it failed)."""
         ended = asyncio.get_running_loop().create_future()
@@ -368,7 +387,25 @@ class TransportAgent(Agent):
                     await self.events.publish(SHUTTLE_FAULT, unit=unit, shuttle=shuttle, detail=str(station))
             elif what in ("late", "planned", "unplanned", "fault", "refused", "abandoned"):
                 self.trace("table", event=what, shuttle=shuttle, detail=str(station), unit=unit)
+        await self._held_up()
         await self._in_order()
+
+    async def _held_up(self) -> None:
+        """A unit's shuttle waiting to get into the station of its leg (``port.held_up``): said once each time
+        (``LegHeldUp``), so that the unit can choose again."""
+        held_up = getattr(self.port, "held_up", None)
+        if held_up is None:
+            return
+        for unit in list(self.legs):
+            shuttle = self.units.get(unit)
+            station = await self._table(held_up, shuttle) if shuttle is not None else None
+            if station is None:
+                self.held.discard(unit)
+            elif unit not in self.held:
+                self.held.add(unit)
+                self.trace("table", event="held up", shuttle=shuttle, station=station, unit=unit)
+                await self.events.publish(LEG_HELD_UP, unit=unit, shuttle=shuttle, station=station,
+                                          agent=self.agents.get(station, station))
 
     async def _in_order(self) -> None:
         """The Infeed's queue in the order of the units' plans: of the units waiting there to be loaded
