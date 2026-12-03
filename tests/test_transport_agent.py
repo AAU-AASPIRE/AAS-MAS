@@ -302,3 +302,17 @@ def test_before_a_live_run_the_shuttles_are_turned_to_the_first_station_and_brou
     pmc = Pmc(90)
     arrange(pmc, spec, [1, 2, 3], settle_s=1.0)
     assert pmc.calls == [("auto", (1, 2, 3), ((60, 180), (60, 60), (180, 60)))]
+
+
+def test_a_shuttle_s_go_counts_only_while_it_is_docked():
+    """A unit that chose again (its leg given back) is not docked when it asks for its next leg; the go that
+    comes with that leg must not stay, or the shuttle would leave its next station at once, the step not done."""
+    from types import SimpleNamespace
+    from aaspire_mas.baby.planar_port import CoordinatedTablePort
+
+    port = SimpleNamespace(docked={}, gone=set(), events=[], t0=0.0)
+    CoordinatedTablePort.go(port, 3, 1.0)
+    assert port.gone == set()
+    port.docked[3] = (0.0, ("k", "Filling", 0.0, 8.0, True))
+    CoordinatedTablePort.go(port, 3, 2.0)
+    assert port.gone == {3}

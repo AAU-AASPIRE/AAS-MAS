@@ -291,7 +291,8 @@ class CoordinatedTablePort:
         return self._schedule(shuttle, now - self.t0)
 
     def go(self, shuttle, now):
-        self.gone.add(shuttle)
+        if shuttle in self.docked:                 # (not docked: nothing to leave, and kept it would let it go
+            self.gone.add(shuttle)                 # at once from the next station it is held at)
         self.events.append((now - self.t0, shuttle, "go", ""))
 
     def idle(self, shuttle) -> bool:
