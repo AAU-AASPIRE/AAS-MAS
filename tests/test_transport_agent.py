@@ -207,8 +207,9 @@ def test_calls_at_the_same_time_on_the_wall_clock_get_different_shuttles():
 
 def test_the_shuttle_nearest_the_infeed_goes_first_even_while_it_is_still_moving_up_the_queue():
     """Seen live (the Infeed's queue straight along the edge): shuttle 6 moving up to the 3rd place was not
-    free, so a unit got shuttle 2 from the 4th, which then had to pass it. While the nearest is still moving
-    up, no shuttle yet (the unit asks again); once there, it."""
+    free, so a unit got shuttle 2 from the 4th, which then had to pass it. The nearest it is, moving up or
+    there. (Refusing while it moved up, live 3 Dec: the shuttles waiting in the queue still had their goal,
+    the dock, so none was free and a unit booked soonest waited 6 s for one.)"""
     import asyncio
     from aaspire_mas.baby.transport_agent import TransportAgent
 
@@ -232,7 +233,7 @@ def test_the_shuttle_nearest_the_infeed_goes_first_even_while_it_is_still_moving
             first = await agent._free_shuttle("unit-1")
             table.moving = set()
             return first, await agent._free_shuttle("unit-1")
-    assert asyncio.run(main()) == (None, 6)
+    assert asyncio.run(main()) == (6, 6)
 
 
 def test_the_unit_booked_soonest_gets_the_shuttle_nearest_the_infeed_swapped_while_they_wait_there():

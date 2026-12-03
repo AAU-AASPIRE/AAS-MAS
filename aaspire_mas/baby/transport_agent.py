@@ -237,18 +237,18 @@ class TransportAgent(Agent):
             _prop("To", to)]}], b.PROVIDER)
 
     async def _free_shuttle(self, unit: str) -> int | None:
-        """A shuttle for a unit's first leg: free, in service, nearest the Infeed's dock (taken now, so
-        that two units asking at once do not get the same one). The queue goes in its order: when the nearest
-        is still moving up it, none yet (busy: the unit asks again), rather than one further back, which would
-        have to pass it."""
+        """A shuttle for a unit's first leg: empty, in service, nearest the Infeed's dock (taken now, so
+        that two units asking at once do not get the same one). The queue goes in its order: one still moving
+        up it (home) counts by the place it is going to, and is as free as one standing there; none further
+        back is given before it, which would have to pass it. Refused (busy: the unit asks again) only when
+        none is empty."""
         taken = {p[1] for p in self.proposed.values()} | set(self.units.values()) | self.out
         idle = await self._table(lambda: {s: self.port.idle(s) for s in self.port.shuttles})
         settling = await self._table(lambda: {s: getattr(self.port, "settling", lambda _: False)(s)
                                               for s in self.port.shuttles})
         ranks = await self._table(lambda: {s: self.port.queue_rank(s) for s in self.port.shuttles})
-        free = [s for s in self.port.shuttles if s not in taken and idle[s]]
-        coming = [s for s in self.port.shuttles if s not in taken and not idle[s] and settling[s]]
-        if not free or (coming and min(ranks[s] for s in coming) < min(ranks[s] for s in free)):
+        free = [s for s in self.port.shuttles if s not in taken and (idle[s] or settling[s])]
+        if not free:
             return None
         chosen = min(free, key=ranks.get)
         self.decide("shuttle", chosen, alternatives=free, criteria="free, nearest the Infeed's dock", unit=unit)
