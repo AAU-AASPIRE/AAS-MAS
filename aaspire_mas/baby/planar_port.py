@@ -188,7 +188,7 @@ class CoordinatedTablePort:
                  speed: float = 0.5, accel: float = 2.0, paths: str = "auto", window_s: float = 5.0,
                  replan_s: float = 1.0, stable_s: float = 0.5, simple: bool = False, joint: bool = False,
                  joint_nodes: int = 60, visits: bool = False, keep_clear: bool = False, keep_s: float = 0.0,
-                 lookahead: bool = False, home_rz: float | None = None):
+                 lookahead: bool = False, home_rz: float | None = None, trips: int = 0):
         import threading
         from planar.coordinator import Coordinator, Pose
         self._Pose = Pose
@@ -219,6 +219,10 @@ class CoordinatedTablePort:
         # buffer, home), turned as its next station wants (the planner turns it on the way, where it costs
         # least); home_rz: so turned at home (deg: as the first station of a trip wants, say)
         self.lookahead = lookahead and paths == "windowed"
+        # trips: each shuttle routed with its next ``trips`` stations in mind (the stations booked after the
+        # place it is sent to): where that place does not say how to be turned, it gets there turned as the
+        # way on is quickest (the turn made where it is on the way, as in the hand-made run)
+        self.trips = trips if paths == "windowed" else 0
         self.home_rz = home_rz
         self.visiting: dict[int, str] = {}     # shuttle: the station it is on its way to (``visits``)
         self.shuttles = sorted(driver.read())
@@ -418,17 +422,19 @@ class CoordinatedTablePort:
             self.events.append((t, x, "arrived", station))
             return
         if self.visits:                            # one goal: the planner takes it up the queue
-            self._send(x, dock, self.graph.stations[station].rz, t, visit=station)
+            self._send(x, dock, self.graph.stations[station].rz, t, visit=station, then=self._then(x, 1))
             return
         nexts = [s for s in self.shuttles if s not in self.docked and s not in self.out and self.legs[s]
                  and self.legs[s][0][1] == station]
         first = min(nexts, key=lambda s: (self._due(s), self.priority[s], s))
         if first == x and not self._taken(dock, x):
-            self._send(x, dock, self.graph.stations[station].rz, t, heading=self._next_rz(x))
+            self._send(x, dock, self.graph.stations[station].rz, t, heading=self._next_rz(x),
+                       then=self._then(x, 1))
             return
         place = self._up_to(chain, here, x, first=1)    # into the queue (not the dock: not its turn)
         if place is not None:
-            self._send(x, place, self.graph.stations[station].rz, t, heading=self._next_rz(x))
+            self._send(x, place, self.graph.stations[station].rz, t, heading=self._next_rz(x),
+                       then=self._then(x, 0))
 
     def _wait_off(self, x, t):
         """A leg to a waiting place: to the free buffer nearest where it is (where it is, if it is on one or
@@ -442,7 +448,7 @@ class CoordinatedTablePort:
             return
         r = self.driver.read()[x]
         best = min(free, key=lambda b: abs(self.buffers[b][0] - r.x) + abs(self.buffers[b][1] - r.y))
-        self._send(x, best, None, t, heading=self._next_rz(x))
+        self._send(x, best, None, t, heading=self._next_rz(x), then=self._then(x, 1))
 
     def _out_of_the_way(self, x, t):
         """Waiting on a station's dock that another shuttle is to go to next: to the free buffer slot
@@ -462,7 +468,7 @@ class CoordinatedTablePort:
         if not free:
             return
         best = min(free, key=lambda b: abs(self.buffers[b][0] - nxt.x) + abs(self.buffers[b][1] - nxt.y))
-        self._send(x, best, None, t, heading=self.graph.stations[self.legs[x][0][1]].rz)
+        self._send(x, best, None, t, heading=self.graph.stations[self.legs[x][0][1]].rz, then=self._then(x, 0))
 
     def _dwell(self, x, t):
         since, (key, station, earliest, duration, hold) = self.docked[x]
@@ -498,6 +504,12 @@ class CoordinatedTablePort:
             best = i
         return None if best is None else chain[best]
 
+    def _then(self, x, after=0):
+        """The stations of the shuttle's legs after its leg ``after`` (``trips`` of them at most)."""
+        if not self.trips:
+            return ()
+        return tuple(leg[1] for leg in self.legs[x][after:] if leg[1] in self.graph.stations)[:self.trips]
+
     def _next_rz(self, x, after=0):
         """The way the shuttle's next station after its leg ``after`` wants it turned (deg), or None."""
         for leg in self.legs[x][after + 1:]:
@@ -506,7 +518,7 @@ class CoordinatedTablePort:
                 return st.rz
         return None
 
-    def _send(self, x, place, rz_deg, t, visit=None, heading=None):
+    def _send(self, x, place, rz_deg, t, visit=None, heading=None, then=()):
         if t < self.retry_at.get(x, 0.0):
             return
         p = self.graph.places[place] if place in self.graph.places else _At(*self.buffers[place])
@@ -536,12 +548,14 @@ class CoordinatedTablePort:
                 self.events.append((self._now, x, "fault", f"to {place}: {getattr(error, 'name', error)}"))
         if visit is not None:
             aside = [self.graph.place_at(bx, by) for bx, by in self.buffers.values()]
-            error = self.coord.visit(x, self._chain(visit), finished, aside=[a for a in aside if a])
+            more = {"then": then} if then else {}
+            error = self.coord.visit(x, self._chain(visit), finished, aside=[a for a in aside if a], **more)
             self.visiting[x] = visit
-        elif self.lookahead and heading is not None:
-            error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished, heading=heading)
         else:
-            error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished)
+            more = {"heading": heading} if self.lookahead and heading is not None else {}
+            if then:
+                more["then"] = then
+            error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished, **more)
         if getattr(error, "value", error):
             self.moving.pop(x, None)
             self.visiting.pop(x, None)
