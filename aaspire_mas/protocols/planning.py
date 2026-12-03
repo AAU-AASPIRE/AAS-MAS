@@ -467,6 +467,12 @@ class Planner:
                 return f"{', '.join(sorted({c.agent for c in above}))} (above) booked {resource} over {step}"
         return None
 
+    async def give_back(self, step: str) -> None:
+        """``step``'s booking given back (the unit chooses again)."""
+        async with self._lock:
+            if step in self.booked:
+                await self._cancel(step)
+
     def done(self, step: str) -> None:
         """The step was carried out: its booking (and its leg's) is the resource's record now."""
         self.booked.pop(step, None)
