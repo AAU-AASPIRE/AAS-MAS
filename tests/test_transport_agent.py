@@ -75,14 +75,25 @@ def test_a_shuttle_carries_one_unit_after_another():
 
 
 def test_a_shuttle_out_of_service_puts_its_unit_in_quarantine_and_the_rest_go_on_without_it():
+    import asyncio
+
     async def main():
         async with Runtime(tracer=MemoryTracer()) as runtime:
             planned = await start_planned("lab", 3)
+            port = planned.port
             batch = await order(planned.line, 5, wip=3, steps=planned.steps, settings=planned.settings)
-            await runtime.clock.sleep(12.0)                         # under way: one shuttle hits something
-            victim = next(u for u in batch.units if u.shuttle is not None and not u.complete)
-            planned.port.driver.accident(victim.shuttle)
-            await batch.done.wait()
+            await runtime.clock.sleep(12.0)
+            # one shuttle hits something, on a filler's dock: there is another filler. (Elsewhere on the lab's
+            # table a shuttle switched off can cut the only way, by the Infeed say: the line stops, rightly.)
+            while True:
+                victim = next((u for u in batch.units if u.shuttle is not None and not u.complete
+                               and port.docked.get(u.shuttle, (0, (None, None)))[1][1] in ("Filling", "Filling2")),
+                              None)
+                if victim is not None:
+                    break
+                await runtime.clock.sleep(0.1)
+            port.driver.accident(victim.shuttle)
+            await asyncio.wait_for(batch.done.wait(), 900.0)    # (simulated: fails, not hangs)
             return planned, batch, victim
     planned, batch, victim = run(main(), SimClock())
     assert victim.quarantined and "out of service" in victim.quarantined and not victim.complete
