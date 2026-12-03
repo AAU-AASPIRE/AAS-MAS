@@ -45,7 +45,8 @@ TRANSPORTING = "Transporting"
 DOCKED = "Docked"                     # (no longer published: the leg's informConfirm says it)
 SHUTTLE_FAULT = "ShuttleFault"        # a unit's shuttle is out of service: its unit cannot go on
 STATION_BLOCKED = "StationBlocked"    # a shuttle out of service stands on a station's dock: no one can dock there
-LEG_HELD_UP = "LegHeldUp"             # a unit's shuttle waits to get into the station of its leg (its dock taken)
+LEG_HELD_UP = "LegHeldUp"             # a unit's shuttle waits to get into the station of its leg (its dock taken);
+                                      # held=False: it moves on again
 INFEED, OUTFEED, WAIT = "Infeed", "Outfeed", "wait"
 QUOTE_SECONDS = 60.0
 DECISION_SECONDS = 60.0
@@ -392,21 +393,27 @@ class TransportAgent(Agent):
 
     async def _held_up(self) -> None:
         """A unit's shuttle waiting to get into the station of its leg (``port.held_up``): said once each time
-        (``LegHeldUp``), so that the unit can choose again. Not for the Outfeed: there is no other."""
+        (``LegHeldUp``), so that the unit can choose again, and once when it moves on (``held=False``: live,
+        3 Dec, a unit chose again on its way, its shuttle long moving, from the times of where it had been
+        held). Not for the Outfeed: there is no other."""
         held_up = getattr(self.port, "held_up", None)
         if held_up is None:
             return
+        self.held &= set(self.legs)                       # (a leg ended: its unit no longer held)
         for unit in list(self.legs):
             shuttle = self.units.get(unit)
             station = await self._table(held_up, shuttle) if shuttle is not None else None
             if station in (None, OUTFEED):
-                self.held.discard(unit)
+                if unit in self.held:
+                    self.held.discard(unit)
+                    self.trace("table", event="moves on", shuttle=shuttle, unit=unit)
+                    await self.events.publish(LEG_HELD_UP, unit=unit, shuttle=shuttle, held=False)
             elif unit not in self.held:
                 self.held.add(unit)
                 self.trace("table", event="held up", shuttle=shuttle, station=station, unit=unit)
                 # with the travel from where its shuttle is now to each station, for the unit's choice
                 times = await self._table(self.port.travel_from, shuttle) if hasattr(self.port, "travel_from") else {}
-                await self.events.publish(LEG_HELD_UP, unit=unit, shuttle=shuttle, station=station,
+                await self.events.publish(LEG_HELD_UP, unit=unit, shuttle=shuttle, station=station, held=True,
                                           agent=self.agents.get(station, station),
                                           times={self.agents.get(s, s): t for s, t in times.items()})
 

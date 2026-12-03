@@ -398,3 +398,34 @@ def test_a_shuttle_held_up_for_the_outfeed_is_not_said_there_is_no_other():
                held=set(), _table=table, trace=lambda *a, **k: None, events=NS(publish=publish), agents={})
     asyncio.run(TransportAgent._held_up(agent))
     assert said == ["Filling2"]
+
+
+def test_a_held_up_shuttle_moving_on_is_said_once():
+    """Live, 3 Dec: a unit held up by the Infeed chose again 3 s after its shuttle moved on, as it reached
+    Filling2, from where it had been held. Moving on is said (held=False), once."""
+    import asyncio
+    from types import SimpleNamespace as NS
+    from aaspire_mas.baby.transport_agent import TransportAgent
+
+    said = []
+
+    async def publish(kind, **data):
+        said.append((data["unit"], data["held"]))
+
+    async def table(f, *a):
+        return f(*a)
+
+    stations = {1: "Filling2"}
+    agent = NS(port=NS(held_up=stations.get, travel_from=lambda x: {}), legs={"u1": None}, units={"u1": 1},
+               held=set(), _table=table, trace=lambda *a, **k: None, events=NS(publish=publish), agents={})
+    asyncio.run(TransportAgent._held_up(agent))
+    asyncio.run(TransportAgent._held_up(agent))
+    stations.clear()                                            # it moves on
+    asyncio.run(TransportAgent._held_up(agent))
+    asyncio.run(TransportAgent._held_up(agent))
+    assert said == [("u1", True), ("u1", False)]
+    stations[1] = "Filling2"                                    # held up again, its leg then ended
+    asyncio.run(TransportAgent._held_up(agent))
+    agent.legs.clear()
+    asyncio.run(TransportAgent._held_up(agent))
+    assert agent.held == set() and said[-1] == ("u1", True)

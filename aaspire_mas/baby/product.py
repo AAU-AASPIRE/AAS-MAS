@@ -564,14 +564,18 @@ class Renewals(Periodic):
 
 class HeldWatch(Cyclic):
     """Its shuttle held up on the way to its next station (the transport agent's ``LegHeldUp``): that
-    station chosen again at once (``choose_again``)."""
+    station chosen again at once (``choose_again``); moving on again (``held=False``), no longer."""
     matches = NOTHING
     critical = False
 
     async def run(self) -> None:
         agent: RecipeProduct = self.agent
         event = await agent._held.get()
-        if event is not None and event.data.get("unit") == agent.unit and agent.carrying is not None:
+        if event is None or event.data.get("unit") != agent.unit or agent.carrying is None:
+            return
+        if event.data.get("held") is False:
+            agent.held_up, agent.held_times = False, {}
+        else:
             agent.held_up, agent.held_times = True, dict(event.data.get("times") or {})
             await agent.choose_again(f"held up for {event.data.get('agent')}")
 

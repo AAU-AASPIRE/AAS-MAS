@@ -320,3 +320,27 @@ def test_a_held_up_unit_costs_the_travel_from_where_its_shuttle_is():
     unit.carrying = NS(task=NS(id="fill"), agent="filler-2")
     asyncio.run(RecipeProduct.choose_again(unit, "held up"))
     assert given == []                                  # from the Infeed it would have switched (11 < 13.6)
+
+
+def test_a_unit_whose_shuttle_moves_on_no_longer_chooses_again():
+    """Live, 3 Dec: held up by the Infeed, then moving, a unit still chose again on its renewals, with the
+    times of where it had been held, as it reached Filling2. Moving on (held=False) ends it."""
+    from types import SimpleNamespace as NS
+    from aaspire_mas.baby.product import HeldWatch
+
+    chosen = []
+    events = [NS(data={"unit": "u", "held": True, "agent": "filler-2", "times": {"filler-1": 2.1}}),
+              NS(data={"unit": "u", "held": False})]
+
+    async def get():
+        return events.pop(0)
+
+    async def choose_again(why):
+        chosen.append(why)
+
+    unit = NS(unit="u", carrying=NS(), held_up=False, held_times={}, _held=NS(get=get), choose_again=choose_again)
+    watch = NS(agent=unit)
+    asyncio.run(HeldWatch.run(watch))
+    assert unit.held_up and unit.held_times == {"filler-1": 2.1} and chosen == ["held up for filler-2"]
+    asyncio.run(HeldWatch.run(watch))
+    assert not unit.held_up and unit.held_times == {} and len(chosen) == 1
