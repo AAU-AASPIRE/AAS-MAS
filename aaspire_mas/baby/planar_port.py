@@ -301,6 +301,36 @@ class CoordinatedTablePort:
         return (shuttle not in self.out and not self.legs[shuttle] and shuttle in self.moving
                 and self._going_to(shuttle) in self._chain(self.end))
 
+    def swappable(self, shuttle) -> int | None:
+        """Standing still in the end station's queue (not on its dock), to be loaded there next: empty, so
+        one such shuttle is as good as another for a unit. Its place in the queue (1: next to the dock), or
+        None."""
+        if shuttle in self.out or shuttle in self.docked or not self.legs[shuttle]:
+            return None
+        if self.legs[shuttle][0][1] != self.end:
+            return None
+        r = self.driver.read().get(shuttle)
+        place = self.graph.place_at(r.x, r.y) if r is not None else None
+        chain = self._chain(self.end)
+        if place not in chain[1:]:
+            return None
+        p = self.graph.places[place]
+        track = getattr(getattr(self.coord, "executor", None), "tracks", {}).get(shuttle)
+        if math.hypot(r.x - p.x, r.y - p.y) >= 0.002 or (track is not None and track.running):
+            return None
+        return chain.index(place)
+
+    def swap(self, a, b) -> None:
+        """Two swappable shuttles' units exchanged (their legs and priorities): each sent on afresh."""
+        for d in (self.legs, self.priority, self.waiting):
+            d[a], d[b] = d[b], d[a]
+        ga, gb = a in self.gone, b in self.gone
+        for x, g in ((a, gb), (b, ga)):
+            (self.gone.add if g else self.gone.discard)(x)
+        for x in (a, b):
+            if x in self.visiting or x in self.moving:
+                self._cancel(x)
+
     def queue_rank(self, shuttle) -> int:
         """Its place in the end station's chain (0: the dock); moving up it, the place it is going to."""
         chain = self._chain(self.end)

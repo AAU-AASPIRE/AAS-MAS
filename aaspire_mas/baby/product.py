@@ -398,6 +398,9 @@ class RecipeProduct(Agent):
             result = await round_.result(settings.step_seconds)
             if result is None or result.type != b.DONE:
                 return self._not_carried(to, "no result in time" if result is None else _why([result]))
+            done = {e.get("idShort"): e.get("value") for c in result.elements for e in c.get("value") or []}
+            if done.get("Shuttle") not in (None, -1, "-1"):      # (the transport agent may have swapped it)
+                self.shuttle = int(done["Shuttle"])
         self.docked_at = to if to not in (WAIT, OUTFEED) else None
         if slot is not None:
             self.at = slot.station or self.at

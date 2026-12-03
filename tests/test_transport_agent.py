@@ -214,6 +214,36 @@ def test_the_shuttle_nearest_the_infeed_goes_first_even_while_it_is_still_moving
     assert asyncio.run(main()) == (None, 6)
 
 
+def test_the_unit_booked_soonest_gets_the_shuttle_nearest_the_infeed_swapped_while_they_wait_there():
+    """Seen live: the units on the three shuttles at the front of the Infeed's queue all booked Filling, the
+    first one for Filling2 on the 4th, and the queue going in its order, Filling2 stood empty until it came.
+    While they wait there empty, the shuttles are swapped so that the soonest booked is nearest the dock."""
+    import asyncio
+    from aaspire_mas.baby.transport_agent import TransportAgent
+
+    class Table:
+        shuttles = [1, 2, 3]
+        place = {1: 1, 2: 2, 3: 3}                 # their places in the Infeed's queue
+        swaps = []
+
+        def swappable(self, s):
+            return self.place[s]
+
+        def swap(self, a, b):
+            self.swaps.append((a, b))
+
+    async def main():
+        async with Runtime():
+            table = Table()
+            agent = TransportAgent("transport", table, {})
+            agent.units = {"u-late": 1, "u-soon": 2, "u-mid": 3}
+            agent.first_start = {"u-late": 30.0, "u-soon": 5.0, "u-mid": 12.0}
+            await agent._in_order()
+            return agent.units, table.swaps
+    units, swaps = asyncio.run(main())
+    assert units == {"u-soon": 1, "u-mid": 2, "u-late": 3} and len(swaps) == 2
+
+
 def test_before_a_live_run_the_shuttles_are_turned_to_the_first_station_and_brought_to_the_infeed():
     """With the PMC's auto routing: those not turned as the fillers want (90) brought each to a flyway centre
     of its own, turned there, then all to the Infeed's dock and queue; already turned: only the last."""

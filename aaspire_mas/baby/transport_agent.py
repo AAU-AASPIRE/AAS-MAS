@@ -115,6 +115,7 @@ class TransportAgent(Agent):
         self.units: dict[str, int] = {}              # unit -> its shuttle
         self.loaded: set[str] = set()                # units through the Infeed
         self.loaded_at: dict[str, float] = {}        # when each was loaded (it left the Infeed: open from then)
+        self.first_start: dict[str, float] = {}      # not loaded yet: its first station's booked start
         self.bookings = BookingList()
         self.performing: dict[str, tuple[I40Message, str, str]] = {}   # unit: (its leg's accept, station, step)
         self._resume: dict[str, tuple[I40Message, str, str]] = {}
@@ -267,6 +268,8 @@ class TransportAgent(Agent):
         priority = str(values.get("Priority") or "")
         priority_key = tuple(json.loads(priority)) if priority else (math.inf,)
         self.units[unit] = shuttle
+        if unit not in self.loaded and station not in (OUTFEED, WAIT):
+            self.first_start[unit] = start
         legs = [] if unit in self.loaded else [(f"{unit}:infeed", INFEED, 0.0, self.load_s, False)]   # loading
         if station == OUTFEED:
             legs.append((f"{unit}:outfeed", OUTFEED, 0.0, self.unload_s, False))
@@ -342,6 +345,7 @@ class TransportAgent(Agent):
             elif what == "left":
                 if station == INFEED and unit is not None:
                     self.loaded.add(unit)
+                    self.first_start.pop(unit, None)
                     self.loaded_at.setdefault(unit, when)
                 if station == OUTFEED:
                     self._end(unit, OUTFEED)                  # unloaded
@@ -364,6 +368,31 @@ class TransportAgent(Agent):
                     await self.events.publish(SHUTTLE_FAULT, unit=unit, shuttle=shuttle, detail=str(station))
             elif what in ("late", "planned", "unplanned", "fault", "refused", "abandoned"):
                 self.trace("table", event=what, shuttle=shuttle, detail=str(station), unit=unit)
+        await self._in_order()
+
+    async def _in_order(self) -> None:
+        """The Infeed's queue in the order of the units' plans: of the units waiting there to be loaded
+        (their shuttles standing in it, empty, so one as good as another), the one whose first station is
+        booked soonest on the shuttle nearest the dock (the queue goes in its order, so a unit on a shuttle
+        further back would keep a free station waiting). Swapped where not."""
+        swappable = getattr(self.port, "swappable", None)
+        waiting = {u: s for u, s in self.units.items() if u not in self.loaded and u in self.first_start}
+        if len(waiting) < 2 or swappable is None:
+            return
+        ranks = await self._table(lambda: {u: swappable(s) for u, s in waiting.items()})
+        units = [u for u in waiting if ranks[u] is not None]
+        if len(units) < 2:
+            return
+        shuttles = [waiting[u] for u in sorted(units, key=lambda u: (ranks[u], waiting[u]))]
+        for u, s in zip(sorted(units, key=lambda u: (self.first_start[u], u)), shuttles):
+            mine = self.units[u]
+            if mine == s:
+                continue
+            other = self._owner(s)
+            await self._table(self.port.swap, mine, s)
+            self.units[u], self.units[other] = s, mine
+            self.decide("shuttle", s, alternatives=[mine, s], unit=u, swapped_with=other,
+                        criteria="the Infeed's queue in the order of the units' booked starts")
 
 
 class Tick(Periodic):
