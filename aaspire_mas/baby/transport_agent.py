@@ -400,9 +400,11 @@ class TransportAgent(Agent):
         if held_up is None:
             return
         self.held &= set(self.legs)                       # (a leg ended: its unit no longer held)
-        for unit in list(self.legs):
-            shuttle = self.units.get(unit)
-            station = await self._table(held_up, shuttle) if shuttle is not None else None
+        shuttles = {unit: self.units.get(unit) for unit in self.legs}
+        # every unit's in one call on the table (on its thread: one hop, not one a unit, each waiting its turn)
+        stations = await self._table(lambda: {u: held_up(s) if s is not None else None for u, s in shuttles.items()})
+        for unit, shuttle in shuttles.items():
+            station = stations[unit]
             if station in (None, OUTFEED):
                 if unit in self.held:
                     self.held.discard(unit)
