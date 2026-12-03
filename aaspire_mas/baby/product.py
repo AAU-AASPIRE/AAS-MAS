@@ -51,7 +51,7 @@ from aaspire_mas.protocols.travel import Pose, TableTravel, TravelModel
 from aaspire_mas.protocols.quotes import QUOTING
 
 from .resource import required
-from .transport_agent import OUTFEED, SHUTTLE_FAULT, STATION_BLOCKED, TRANSPORTING, WAIT
+from .transport_agent import LEG_HELD_UP, OUTFEED, SHUTTLE_FAULT, STATION_BLOCKED, TRANSPORTING, WAIT
 
 
 @dataclass(frozen=True)
@@ -85,6 +85,8 @@ class Move:
 class Settings:
     horizon: int = 3                      # steps booked beyond the next (12.5: 3)
     renew_seconds: float = 5.0            # tentative bookings renewed (12.5: 5 s)
+    switch_share: float = 0.05            # its shuttle held up: another station taken if it finishes the step this
+                                          # share of the time left sooner (12.5: 5 % of the cost; the user, 3 Dec)
     answer_seconds: float = 1.0           # a call's and a quote request's deadline
     step_seconds: float = 600.0           # a step's result awaited; a step waited for
     again_seconds: float = 1.0            # asked again while busy
@@ -125,6 +127,9 @@ class RecipeProduct(Agent):
         self.shuttle: int | None = None                   # carried by the table: its shuttle
         self.docked_at: str | None = None                 # the station its shuttle holds it at (until its next leg)
         self.shuttle_out = False                          # its shuttle went out of service
+        self.carrying: Slot | None = None                 # the step whose leg is under way
+        self.held_up = False                              # and its shuttle waits to get into the station
+        self._choosing = asyncio.Lock()
         self.carrier = self.settings.transport            # the transport agent that carries it (found at start)
         self.planner = Planner(self, self.settings.horizon, self.settings.answer_seconds, policy=self.settings.policy,
                                travel=self.settings.travel, position=lambda: self.at, carrier=self.settings.transport)
@@ -166,6 +171,8 @@ class RecipeProduct(Agent):
             self.add_behaviour(behaviour)
         if self.settings.transport:
             self._faults = await self.events.subscribe(SHUTTLE_FAULT, history=False)
+            self._held = await self.events.subscribe(LEG_HELD_UP, history=False)
+            self.add_behaviour(HeldWatch())
             # a station blocked before this unit started counts too (the events' history)
             self._blocks = await self.events.subscribe(STATION_BLOCKED, history=True)
             self.add_behaviour(FaultWatch())
@@ -395,7 +402,11 @@ class RecipeProduct(Agent):
             self.docked_at = None
             self.trace("transport", event="accepted", to=to, shuttle=self.shuttle)
             await round_.accept(proposal)
-            result = await round_.result(settings.step_seconds)
+            self.carrying, self.held_up = slot, False
+            try:
+                result = await round_.result(settings.step_seconds)
+            finally:
+                self.carrying, self.held_up = None, False
             if result is None or result.type != b.DONE:
                 return self._not_carried(to, "no result in time" if result is None else _why([result]))
             done = {e.get("idShort"): e.get("value") for c in result.elements for e in c.get("value") or []}
@@ -406,6 +417,32 @@ class RecipeProduct(Agent):
             self.at = slot.station or self.at
         self.trace("transport", event="carried", to=to, shuttle=self.shuttle)
         return True
+
+    async def choose_again(self, why: str) -> None:
+        """Its shuttle held up on the way to the station booked for its next step (the dock taken): the step
+        quoted again at every station; one that finishes it sooner by more than ``switch_share`` of the time
+        left (12.5) is chosen instead: the leg's booking given back (the transport agent stops the leg, its
+        shuttle stays where it is) and the plan made again, from the quotes."""
+        slot = self.carrying
+        if slot is None or self._choosing.locked():
+            return
+        async with self._choosing:
+            now = self.clock.now()
+            quotes = [q for q in await self.planner.quotes(slot.task, now, self.priority) if q.doable]
+            if self.carrying is not slot or not self.held_up:
+                return                                       # (there meanwhile, or moving on)
+            options = {q.agent: self.planner.option(slot.task, q, now, self.at) for q in quotes}
+            booked = options.get(slot.agent)
+            best = min(options.values(), key=lambda o: (o.finish, o.quote.agent), default=None)
+            if booked is None or best is None or best.quote.agent == slot.agent:
+                return
+            if best.finish >= booked.finish - self.settings.switch_share * max(booked.finish - now, 0.0):
+                return
+            self.decide("switch", best.quote.agent, alternatives=[o.summary(now) for o in options.values()],
+                        criteria=f"its shuttle held up for {slot.agent}; {best.quote.agent} finishes {slot.task.id} "
+                                 f"more than {self.settings.switch_share:.0%} of the time left sooner (12.5)",
+                        step=slot.task.id, why=why, was=slot.agent)
+            await self.planner.give_back(leg_of(slot.task.id))
 
     async def _find_carrier(self) -> str | None:
         """The transport agent: a quote for Transporting asked of every resource agent, the one that can
@@ -504,7 +541,8 @@ class Work(OneShot):
 
 
 class Renewals(Periodic):
-    """The tentative bookings renewed; a lapse, or a unit above in a slot, makes the plan again."""
+    """The tentative bookings renewed; a lapse, or a unit above in a slot, makes the plan again. Its shuttle
+    held up: the next step's station chosen again (``choose_again``)."""
     matches = NOTHING
     critical = False
 
@@ -514,6 +552,22 @@ class Renewals(Periodic):
             why = await agent.planner.renew(agent.priority)
             if why:
                 agent.replan(why)
+        if agent.held_up:
+            await agent.choose_again("still held up")
+
+
+class HeldWatch(Cyclic):
+    """Its shuttle held up on the way to its next station (the transport agent's ``LegHeldUp``): that
+    station chosen again at once (``choose_again``)."""
+    matches = NOTHING
+    critical = False
+
+    async def run(self) -> None:
+        agent: RecipeProduct = self.agent
+        event = await agent._held.get()
+        if event is not None and event.data.get("unit") == agent.unit and agent.carrying is not None:
+            agent.held_up = True
+            await agent.choose_again(f"held up for {event.data.get('agent')}")
 
 
 class Watch(Cyclic):
