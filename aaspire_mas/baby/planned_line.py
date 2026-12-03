@@ -315,19 +315,17 @@ STALL_S = 120.0        # a live run with no step done and no shuttle docked for 
 
 
 async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str, driver, out: Path,
-                   gif: bool = False, limit_s: float = 900.0, paths: str = "auto", period: float = 0.05) -> dict:
-    """The line on the agents' real clock with the table's live window (planar-controller's demo)."""
-    import types
-    import planar
-    sys.path.insert(0, str(Path(planar.__file__).resolve().parent.parent / "tools"))
-    import demo_planned as demo                     # planar-controller's live window
+                   limit_s: float = 900.0, paths: str = "auto", period: float = 0.05, shown: dict | None = None) -> dict:
+    """The line on the agents' real clock, recorded as it goes. ``shown``: what the live window draws (the
+    port, the shuttles' numbers, their tracks, the re-plans, the latest readings), kept up to date here and
+    drawn on another thread (``live``)."""
+    shown = {} if shown is None else shown
     async with Runtime(tracer=MemoryTracer()) as runtime:
         clock = runtime.clock
         planned = await start_planned(table, shuttles, driver, rule, policy, threaded=True,
                                       motion_options={"paths": paths}, period=period)
         port = planned.port
         xids = {x: k + 1 for k, x in enumerate(port.shuttles)}
-        view = demo.LiveView(port.graph, xids, types.SimpleNamespace(gif=gif))
         port.table.log = NegotiationLog(runtime.tracer, port, xids)
         record = Record(port)
         t0 = clock.now()
@@ -335,6 +333,7 @@ async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str
         track_xy, replans, seen = {x: [] for x in xids}, [], 0
         home_by, saved, progress, stopped = None, 0.0, (0.0, -1), ""
         out.mkdir(parents=True, exist_ok=True)
+        shown.update(port=port, xids=xids, track_xy=track_xy, replans=replans)
         while True:
             readings = port.driver.read()
             now = clock.now() - port.t0
@@ -343,10 +342,7 @@ async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str
             record.sample(now, readings)
             replans += [t for t, _, w, _ in port.table.events[seen:] if w == "planned" and t is not None]
             seen = len(port.table.events)
-            try:
-                view.update(now, port.table, readings, track_xy, replans)
-            except Exception:                   # noqa: BLE001 (the window closed: the run goes on without it)
-                pass
+            shown.update(now=now, readings=readings)
             if now - saved > 10.0:              # the record kept up to date: a run stopped is still there to see
                 saved = now
                 record.save(out / "record.json", runtime.tracer, batch, now)
@@ -369,7 +365,7 @@ async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str
                 print(stopped, flush=True)
                 break
             await asyncio.sleep(0.1)
-        view.update(clock.now() - port.t0, port.table, port.driver.read(), track_xy, replans, force=True)
+        shown.update(now=clock.now() - port.t0, readings=port.driver.read())
         found = measures(batch, t0, planned.transport.loaded_at)
         found["complete"] = sum(u.complete for u in batch.units)
         found["replans"] = port.table.replans
@@ -378,6 +374,46 @@ async def live_run(table: str, units: int, shuttles: int, rule: str, policy: str
         record.save(out / "record.json", runtime.tracer, batch, clock.now() - port.t0)
         found["home"] = {x: port.graph.place_at(r.x, r.y) for x, r in port.driver.read().items()}
         found["stopped"] = stopped
+    return found
+
+
+def live(args, driver) -> dict:
+    """``live_run`` on a thread of its own (the agents' event loop), its live window (planar-controller's
+    demo) drawn here, on the main thread. A redraw takes about 0.1 s: drawn in the agents' event loop it held
+    every agent up (live, 4 Dec: the port ticked every 120 ms instead of 36 ms; 117.5 s against 100.8 s
+    without the window, two runs each)."""
+    import threading
+    import types
+    import planar
+    sys.path.insert(0, str(Path(planar.__file__).resolve().parent.parent / "tools"))
+    import demo_planned as demo                     # planar-controller's live window
+    shown, ended = {}, {}
+
+    def agents():
+        try:
+            ended["found"] = asyncio.run(live_run(args.table, args.units, args.shuttles, args.priority, args.policy,
+                                                  driver, args.out, paths=args.paths, period=args.period,
+                                                  shown=shown))
+        except BaseException as e:  # noqa: BLE001 (raised again on the main thread)
+            ended["error"] = e
+    thread = threading.Thread(target=agents, name="agents", daemon=True)
+    thread.start()
+    view = None
+    while thread.is_alive():
+        if view is None and "now" in shown:
+            view = demo.LiveView(shown["port"].graph, shown["xids"], types.SimpleNamespace(gif=args.gif))
+        if view is not None:
+            try:
+                view.update(shown["now"], shown["port"].table, shown["readings"], shown["track_xy"], shown["replans"])
+            except Exception:  # noqa: BLE001 (the window closed, or the table changed while drawn: drawn again)
+                pass
+        thread.join(0.1)
+    if "error" in ended:
+        raise ended["error"]
+    found = ended["found"]
+    if view is not None:
+        view.update(shown["now"], shown["port"].table, shown["readings"], shown["track_xy"], shown["replans"],
+                    force=True)
     found["view"] = view
     return found
 
@@ -452,8 +488,7 @@ def main(argv=None) -> int:
                   f"{sorted(found_table.holes) or 'none'}; the route layout: {args.table}", flush=True)
             arrange(driver, routes(args.table), sorted(driver.read())[:args.shuttles])
             if args.live:
-                found = asyncio.run(live_run(args.table, args.units, args.shuttles, args.priority, args.policy, driver,
-                                             args.out, args.gif, paths=args.paths, period=args.period))
+                found = live(args, driver)
             else:
                 found = run(batch_run(args.table, args.units, args.shuttles, args.priority, args.policy, driver,
                                       paths=args.paths, period=args.period))
