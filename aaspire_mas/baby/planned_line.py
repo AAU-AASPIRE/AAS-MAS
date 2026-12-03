@@ -403,6 +403,8 @@ def main(argv=None) -> int:
                    help="s between the transport agent's ticks of the table (each reads every shuttle)")
     p.add_argument("--live", action="store_true", help="with --driver pmc: show it in a window as it goes")
     p.add_argument("--gif", action="store_true", help="with --live: save the window as live.gif")
+    p.add_argument("--hold", type=float, default=900.0,
+                   help="with --live: s the window stays open after the run unless closed (a batch of runs: a few)")
     p.add_argument("--out", type=Path, default=Path("planned-line"))
     p.add_argument("--grid", action="store_true",
                    help="every priority rule on 6 and 9 units, 3 and 4 shuttles: one line each")
@@ -475,7 +477,7 @@ def main(argv=None) -> int:
         done = f"{found['complete']} of {args.units} done in {found.get('makespan', 0):.1f} s"
         outcome = (f"Stopped ({found['stopped'].removesuffix(': stopped')}): {done}" if found.get("stopped")
                    else f"Finished: {done}; the table is free")
-        found["view"].finish(args.out, outcome=outcome)
+        found["view"].finish(args.out, outcome=outcome, hold_s=args.hold)
     return 0 if found["complete"] == args.units else 1
 
 
