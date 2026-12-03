@@ -90,8 +90,12 @@ def poses(spec: dict) -> dict[str, tuple[float, float, float]]:
 
 
 def start_heading(spec: dict) -> float | None:
-    """The way the shuttles face at the start (degrees): as the stations of the line's first step want them
-    (the fillers': both 90), so the first trip needs no turn; None where they differ or say nothing."""
+    """The way the shuttles face at the start (degrees): as the Infeed's dock wants them, where it says;
+    else as the stations of the line's first step want them (the fillers': both 90), so the first trip needs
+    no turn; None where they differ or say nothing."""
+    infeed = spec["stations"].get("Infeed", {}).get("dock", [None, None, None])
+    if len(infeed) > 2 and infeed[2] is not None:
+        return float(infeed[2])
     skill = LAB_VIAL[0].skill
     stations = {AGENTS[a] for a, skills in LAB_SKILLS.items() if a in AGENTS and any(k.name == skill for k in skills)}
     rzs = {spec["stations"][s]["dock"][2] for s in stations if s in spec["stations"]}
