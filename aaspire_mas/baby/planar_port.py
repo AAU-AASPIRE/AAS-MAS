@@ -194,7 +194,7 @@ class CoordinatedTablePort:
         from planar.coordinator import Coordinator, Pose
         self._Pose = Pose
         self.graph = RouteGraph(layout, route_spec)
-        self.driver = driver
+        self.driver = driver = _OneRead(driver)          # (the planner's and its executor's reads too)
         self.simulated = hasattr(driver, "advance")
         self.end = end
         self.slack, self.slack_s = slack, slack_s
@@ -395,6 +395,13 @@ class CoordinatedTablePort:
                     self.blocking[x] += dt
         if self.simulated:
             self.driver.advance(t)
+        self.driver.hold()                             # the table read once for the whole tick
+        try:
+            return self._tick(t, seen)
+        finally:
+            self.driver.release()
+
+    def _tick(self, t: float, seen: int) -> list[tuple]:
         self.coord.tick(t)
         self._from_coord()
         way = getattr(self.coord, "way", None)
@@ -705,6 +712,30 @@ class CoordinatedTablePort:
             out.append((station, arrive + self.t0, start + self.t0, start + duration + self.t0))
             when, here = start + duration, station
         return out
+
+
+class _OneRead:
+    """The table's driver, read once a tick: every read in the port's tick (its own, the planner's and its
+    executor's) is the reading taken at its start. Live a PMC read takes about 16 ms and a tick read it two to
+    three times (4 Dec: the port ticked every 36 ms, not every 20 ms as asked). Outside a tick, a read is the
+    table's as it is."""
+
+    def __init__(self, driver):
+        self._driver = driver
+        self._held = None
+
+    def __getattr__(self, name):
+        return getattr(self._driver, name)
+
+    def hold(self) -> None:
+        self._held = self._driver.read()
+
+    def release(self) -> None:
+        self._held = None
+
+    def read(self):
+        held = self._held
+        return held if held is not None else self._driver.read()
 
 
 class _At:
