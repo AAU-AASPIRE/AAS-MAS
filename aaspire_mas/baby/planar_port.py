@@ -310,6 +310,25 @@ class CoordinatedTablePort:
             return None
         return self.legs[shuttle][0][1]
 
+    def travel_from(self, shuttle) -> dict[str, float]:
+        """{station: s} from where the shuttle is now to each station's dock, routed alone as ``travel`` (with
+        its slack): for a unit choosing again on the way, whose travel from its last station would be wrong
+        (on a one-way ring, a station just passed is behind it: against the ring, or round)."""
+        g = self.graph
+        r = self.driver.read().get(shuttle)
+        if r is None:
+            return {}
+        here = min(g.places.values(), key=lambda p: math.hypot(p.x - r.x, p.y - r.y)).name
+        planner, found = Planner(g), {}
+        for b, sb in g.stations.items():
+            if g.travel(here, sb.dock, station=b) == math.inf:
+                continue
+            route = planner.route(Request(0, 0, here, math.degrees(r.rz), [Visit(b, 0.0, hold=False)]), _Empty())
+            arrive = next((s.t0 for s in route.steps if s.kind == "dwell"), None) if route is not None else None
+            if arrive is not None:
+                found[b] = round(arrive * self.slack + self.slack_s, 3)
+        return found
+
     def settling(self, shuttle) -> bool:
         """Nothing left to do, moving up the end station's queue (home)."""
         return (shuttle not in self.out and not self.legs[shuttle] and shuttle in self.moving

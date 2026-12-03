@@ -159,6 +159,21 @@ def test_by_default_the_windowed_planner_on_a_free_layout_and_the_coordinator_wh
     assert isinstance(port.coord, Coordinator)
 
 
+def test_the_travel_from_where_a_shuttle_is_counts_the_way_the_table_goes():
+    """Held up by Filling2 (corner-clear-turned): Filling2 is the nearer, though from the Infeed (the unit's
+    last station, what it would count) Filling is."""
+    import math
+    from aaspire_mas.baby.planar_port import CoordinatedTablePort
+    from aaspire_mas.baby.planned_line import layout, routes
+    from planar.sim_driver import SimDriver
+    t = "sim-full-corner-clear-turned"
+    port = CoordinatedTablePort(layout(t), routes(t), SimDriver(layout(t), {1: (0.18, 0.54, math.pi / 2)}), visits=True)
+    here = port.travel_from(1)
+    infeed = {leg["toStation"]: leg["seconds"] for leg in port.travel() if leg["fromStation"] == "Infeed"}
+    assert here["Filling2"] < here["Filling"] and infeed["Filling"] < infeed["Filling2"]
+    assert set(here) == set(port.graph.stations)
+
+
 def test_with_turn_out_a_shuttle_leaving_a_module_backs_out_to_the_flyway_centre_and_turns_there():
     """The user's way: off Filling (turned 90) to Stoppering (0), first to the turn spot in front of Filling's
     dock, turned 0 there; not so off the Infeed's dock (no module, no spot of its own in front)."""
