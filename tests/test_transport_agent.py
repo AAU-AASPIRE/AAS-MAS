@@ -184,6 +184,36 @@ def test_calls_at_the_same_time_on_the_wall_clock_get_different_shuttles():
     assert sorted(shuttles) == [1, 2, 3]
 
 
+def test_the_shuttle_nearest_the_infeed_goes_first_even_while_it_is_still_moving_up_the_queue():
+    """Seen live (the Infeed's queue straight along the edge): shuttle 6 moving up to the 3rd place was not
+    free, so a unit got shuttle 2 from the 4th, which then had to pass it. While the nearest is still moving
+    up, no shuttle yet (the unit asks again); once there, it."""
+    import asyncio
+    from aaspire_mas.baby.transport_agent import TransportAgent
+
+    class Table:
+        shuttles = [2, 5, 6]
+        moving = {6}
+
+        def idle(self, s):
+            return s not in self.moving
+
+        def settling(self, s):
+            return s in self.moving
+
+        def queue_rank(self, s):
+            return {6: 3, 2: 4, 5: 5}[s]
+
+    async def main():
+        async with Runtime():
+            table = Table()
+            agent = TransportAgent("transport", table, {})
+            first = await agent._free_shuttle("unit-1")
+            table.moving = set()
+            return first, await agent._free_shuttle("unit-1")
+    assert asyncio.run(main()) == (None, 6)
+
+
 def test_before_a_live_run_the_shuttles_are_turned_to_the_first_station_and_brought_to_the_infeed():
     """With the PMC's auto routing: those not turned as the fillers want (90) brought each to a flyway centre
     of its own, turned there, then all to the Infeed's dock and queue; already turned: only the last."""

@@ -69,6 +69,10 @@ class TablePort(Protocol):
 
     def queue_rank(self, shuttle: int) -> int: ...                               # pragma: no cover
 
+    def settling(self, shuttle: int) -> bool:
+        """Nothing left to do, but still moving up the end station's queue (ranked where it is going)."""
+        return False
+
     def travel(self) -> list[dict]: ...                                          # pragma: no cover
 
 
@@ -233,12 +237,17 @@ class TransportAgent(Agent):
 
     async def _free_shuttle(self, unit: str) -> int | None:
         """A shuttle for a unit's first leg: free, in service, nearest the Infeed's dock (taken now, so
-        that two units asking at once do not get the same one)."""
+        that two units asking at once do not get the same one). The queue goes in its order: when the nearest
+        is still moving up it, none yet (busy: the unit asks again), rather than one further back, which would
+        have to pass it."""
         taken = {p[1] for p in self.proposed.values()} | set(self.units.values()) | self.out
         idle = await self._table(lambda: {s: self.port.idle(s) for s in self.port.shuttles})
+        settling = await self._table(lambda: {s: getattr(self.port, "settling", lambda _: False)(s)
+                                              for s in self.port.shuttles})
         ranks = await self._table(lambda: {s: self.port.queue_rank(s) for s in self.port.shuttles})
         free = [s for s in self.port.shuttles if s not in taken and idle[s]]
-        if not free:
+        coming = [s for s in self.port.shuttles if s not in taken and not idle[s] and settling[s]]
+        if not free or (coming and min(ranks[s] for s in coming) < min(ranks[s] for s in free)):
             return None
         chosen = min(free, key=ranks.get)
         self.decide("shuttle", chosen, alternatives=free, criteria="free, nearest the Infeed's dock", unit=unit)

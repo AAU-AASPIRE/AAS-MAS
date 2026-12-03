@@ -296,9 +296,15 @@ class CoordinatedTablePort:
             return False
         return self.at.get(shuttle) in self._chain(self.end)
 
+    def settling(self, shuttle) -> bool:
+        """Nothing left to do, moving up the end station's queue (home)."""
+        return (shuttle not in self.out and not self.legs[shuttle] and shuttle in self.moving
+                and self._going_to(shuttle) in self._chain(self.end))
+
     def queue_rank(self, shuttle) -> int:
+        """Its place in the end station's chain (0: the dock); moving up it, the place it is going to."""
         chain = self._chain(self.end)
-        place = self.at.get(shuttle)
+        place = self._going_to(shuttle) if shuttle in self.moving else self.at.get(shuttle)
         return chain.index(place) if place in chain else 99
 
     def travel(self) -> list[dict]:
