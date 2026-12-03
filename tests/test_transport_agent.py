@@ -148,6 +148,27 @@ def test_by_default_the_windowed_planner_on_a_free_layout_and_the_coordinator_wh
     assert isinstance(port.coord, Coordinator)
 
 
+def test_with_turn_out_a_shuttle_leaving_a_module_backs_out_to_the_flyway_centre_and_turns_there():
+    """The user's way: off Filling (turned 90) to Stoppering (0), first to the turn spot in front of Filling's
+    dock, turned 0 there; not so off the Infeed's dock (no module, no spot of its own in front)."""
+    import math
+    from aaspire_mas.baby.planar_port import CoordinatedTablePort
+    from aaspire_mas.baby.planned_line import layout, routes
+    from planar.sim_driver import SimDriver
+    t = "sim-full-corner"
+    port = CoordinatedTablePort(layout(t), routes(t), SimDriver(layout(t), {1: (0.06, 0.36, math.pi / 2),
+                                                                          2: (0.06, 0.06, 0.0)}),
+                                visits=True, turn_out=True)
+    port.start(0.0)
+    sent = []
+    port._send = lambda x, place, rz, t, **k: sent.append((x, place, rz, k.get("turned")))
+    assert port._turn_out(1, "D:Filling", "Stoppering", 0.0)
+    spot = port.graph.places[sent[0][1]]
+    assert sent == [(1, sent[0][1], 0.0, True)] and spot.kind == "spot"
+    assert math.isclose(spot.y, 0.36) and math.isclose(spot.x, 0.12)        # straight out in front of it
+    assert not port._turn_out(2, "D:Infeed", "Filling", 0.0)
+
+
 def test_calls_at_the_same_time_on_the_wall_clock_get_different_shuttles():
     """On the wall clock the table answers on its thread, so calls for proposals overlap: two units
     asking at once must not be promised the same free shuttle (seen live: three units, one shuttle)."""

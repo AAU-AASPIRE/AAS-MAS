@@ -188,7 +188,7 @@ class CoordinatedTablePort:
                  speed: float = 0.5, accel: float = 2.0, paths: str = "auto", window_s: float = 5.0,
                  replan_s: float = 1.0, stable_s: float = 0.5, simple: bool = False, joint: bool = False,
                  joint_nodes: int = 60, visits: bool = False, keep_clear: bool = False, keep_s: float = 0.0,
-                 lookahead: bool = False, home_rz: float | None = None, trips: int = 0):
+                 lookahead: bool = False, home_rz: float | None = None, trips: int = 0, turn_out: bool = False):
         import threading
         from planar.coordinator import Coordinator, Pose
         self._Pose = Pose
@@ -223,6 +223,9 @@ class CoordinatedTablePort:
         # place it is sent to): where that place does not say how to be turned, it gets there turned as the
         # way on is quickest (the turn made where it is on the way, as in the hand-made run)
         self.trips = trips if paths == "windowed" else 0
+        # turn_out: off a station's dock, to a station that wants it turned another way, first back out to
+        # the turn spot in front of the dock (the flyway's centre) and turned there, then on (the user's way)
+        self.turn_out = turn_out and paths == "windowed"
         self.home_rz = home_rz
         self.visiting: dict[int, str] = {}     # shuttle: the station it is on its way to (``visits``)
         self.shuttles = sorted(driver.read())
@@ -457,6 +460,8 @@ class CoordinatedTablePort:
             self.coord.pin(x, True)
             self.events.append((t, x, "arrived", station))
             return
+        if self.turn_out and self._turn_out(x, here, station, t):
+            return
         if self.visits:                            # one goal: the planner takes it up the queue
             self._send(x, dock, self.graph.stations[station].rz, t, visit=station, then=self._then(x, 1))
             return
@@ -471,6 +476,22 @@ class CoordinatedTablePort:
         if place is not None:
             self._send(x, place, self.graph.stations[station].rz, t, heading=self._next_rz(x),
                        then=self._then(x, 0))
+
+    def _turn_out(self, x, here, station, t) -> bool:
+        """On a station's dock, to a station that wants it turned another way: to the turn spot in front of
+        the dock, turned so (sent: True)."""
+        rz = self.graph.stations[station].rz
+        p = self.graph.places.get(here)
+        if rz is None or p is None or p.kind != "dock" or self.graph.stations[p.station].rz is None:
+            return False                           # (a module's dock only: not the Infeed's, the Outfeed's)
+        r = self.driver.read()[x]
+        if abs((math.degrees(r.rz) - rz + 180) % 360 - 180) < 1:
+            return False
+        spots = [e.to for e in self.graph.out[here] if self.graph.places[e.to].kind == "spot"]
+        if not spots:
+            return False
+        self._send(x, spots[0], rz, t, heading=rz, then=self._then(x, 0), turned=True)
+        return True
 
     def _wait_off(self, x, t):
         """A leg to a waiting place: to the free buffer nearest where it is (where it is, if it is on one or
@@ -554,7 +575,7 @@ class CoordinatedTablePort:
                 return st.rz
         return None
 
-    def _send(self, x, place, rz_deg, t, visit=None, heading=None, then=()):
+    def _send(self, x, place, rz_deg, t, visit=None, heading=None, then=(), turned=False):
         if t < self.retry_at.get(x, 0.0):
             return
         p = self.graph.places[place] if place in self.graph.places else _At(*self.buffers[place])
@@ -588,7 +609,7 @@ class CoordinatedTablePort:
             error = self.coord.visit(x, self._chain(visit), finished, aside=[a for a in aside if a], **more)
             self.visiting[x] = visit
         else:
-            more = {"heading": heading} if self.lookahead and heading is not None else {}
+            more = {"heading": heading} if (self.lookahead or turned) and heading is not None else {}
             if then:
                 more["then"] = then
             error = self.coord.submit(x, self._Pose(p.x, p.y, rz), finished, **more)
