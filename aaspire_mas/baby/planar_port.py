@@ -40,6 +40,7 @@ except ImportError as e:                                       # pragma: no cove
 
 IDLE = (math.inf,)                    # a shuttle carrying no unit: below every unit
 WAIT = "wait"                         # a leg to a waiting place (a buffer), off the stations' way
+HELD_S = 1.0                          # sent to a station with no route there this long: held up (``held_up``)
 OUT_AFTER_S = 3.0                     # a shuttle in a fault (not an obstacle stop) this long: out of service
 
 
@@ -240,6 +241,7 @@ class CoordinatedTablePort:
         self.retry_at: dict[int, float] = {}   # a move refused (a fault cleared): not sent again before
         self.waited = {x: 0.0 for x in self.shuttles}    # s standing with stations still to go (not at one)
         self.blocking = {x: 0.0 for x in self.shuttles}  # of it, s standing on a station's dock (others kept out)
+        self._held_since: dict[int, float] = {}          # sent to a station, with no route there since
         self._last_t = 0.0
         self.out: set[int] = set()             # shuttles out of service (switched off, a fault not cleared)
         self._faulted: dict[int, float] = {}   # since when a shuttle reads in a fault
@@ -299,6 +301,14 @@ class CoordinatedTablePort:
         if shuttle in self.out or self.legs[shuttle] or shuttle in self.moving or shuttle in self.docked:
             return False
         return self.at.get(shuttle) in self._chain(self.end)
+
+    def held_up(self, shuttle) -> str | None:
+        """The station a shuttle is sent to but waits to get into, with no route there for ``HELD_S`` (its
+        dock taken, no place free in its queue), else None. (Not on its way to the Infeed: to be loaded.)"""
+        since = self._held_since.get(shuttle)
+        if since is None or getattr(self, "_now", 0.0) - since < HELD_S or not self.legs[shuttle]:
+            return None
+        return self.legs[shuttle][0][1]
 
     def settling(self, shuttle) -> bool:
         """Nothing left to do, moving up the end station's queue (home)."""
@@ -368,6 +378,13 @@ class CoordinatedTablePort:
             self.driver.advance(t)
         self.coord.tick(t)
         self._from_coord()
+        way = getattr(self.coord, "way", None)
+        for x in self.shuttles:
+            station = self.legs[x][0][1] if self.legs[x] else None
+            if way is not None and x in self.moving and station not in (None, self.end, WAIT) and not list(way(x)):
+                self._held_since.setdefault(x, t)
+            else:
+                self._held_since.pop(x, None)
         self._out_of_service(t)
         for x in sorted(self.shuttles, key=lambda s: (self._due(s), self.priority[s], s)):
             if x in self.moving or x in self.out:
