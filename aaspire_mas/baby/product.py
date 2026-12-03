@@ -129,6 +129,7 @@ class RecipeProduct(Agent):
         self.shuttle_out = False                          # its shuttle went out of service
         self.carrying: Slot | None = None                 # the step whose leg is under way
         self.held_up = False                              # and its shuttle waits to get into the station
+        self.switched: set[str] = set()                   # the steps it switched station for (once per step)
         self._choosing = asyncio.Lock()
         self.carrier = self.settings.transport            # the transport agent that carries it (found at start)
         self.planner = Planner(self, self.settings.horizon, self.settings.answer_seconds, policy=self.settings.policy,
@@ -422,9 +423,10 @@ class RecipeProduct(Agent):
         """Its shuttle held up on the way to the station booked for its next step (the dock taken): the step
         quoted again at every station; one that finishes it sooner by more than ``switch_share`` of the time
         left (12.5) is chosen instead: the leg's booking given back (the transport agent stops the leg, its
-        shuttle stays where it is) and the plan made again, from the quotes."""
+        shuttle stays where it is) and the plan made again, from the quotes. Once per step: switched, it
+        waits at the new station (the user, 3 Dec: live, a unit switched back and forth three times in 9 s)."""
         slot = self.carrying
-        if slot is None or self._choosing.locked():
+        if slot is None or slot.task.id in self.switched or self._choosing.locked():
             return
         async with self._choosing:
             now = self.clock.now()
@@ -442,6 +444,7 @@ class RecipeProduct(Agent):
                         criteria=f"its shuttle held up for {slot.agent}; {best.quote.agent} finishes {slot.task.id} "
                                  f"more than {self.settings.switch_share:.0%} of the time left sooner (12.5)",
                         step=slot.task.id, why=why, was=slot.agent)
+            self.switched.add(slot.task.id)
             await self.planner.give_back(leg_of(slot.task.id))
 
     async def _find_carrier(self) -> str | None:

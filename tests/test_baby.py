@@ -262,3 +262,33 @@ def test_the_line_over_zenoh_stations_in_one_runtime_units_in_another():
         assert not runs_overlap(resource.runs)
     unit = batch.units[0].unit                                  # one unit's trace across both processes
     assert station_trace.where(unit=unit, kind="received") and unit_trace.where(unit=unit, kind="decision")
+
+
+def test_a_held_up_unit_switches_station_once_per_step_never_back():
+    """The user, 3 Dec: live, a unit switched filler three times in 9 s. Held up, it takes another station
+    that finishes the step 5 % of the time left sooner, once; held up there too, it waits, even when the
+    quotes now favour the one it left."""
+    from types import SimpleNamespace as NS
+
+    finish = {"filler-2": 30.0, "filler-1": 20.0}                 # first: filler-1 the sooner
+    given = []
+
+    class Planner:
+        async def quotes(self, task, now, priority):
+            return [NS(agent=a, doable=True) for a in finish]
+
+        def option(self, task, q, now, at):
+            return NS(finish=finish[q.agent], quote=q, summary=lambda now: q.agent)
+
+        async def give_back(self, step):
+            given.append(step)
+
+    unit = NS(clock=NS(now=lambda: 0.0), planner=Planner(), priority=(0,), at=None, held_up=True,
+              settings=Settings(), switched=set(), _choosing=asyncio.Lock(), decide=lambda *a, **k: None)
+    unit.carrying = NS(task=NS(id="fill"), agent="filler-2")
+    asyncio.run(RecipeProduct.choose_again(unit, "held up"))
+    assert given == ["to:fill"] and unit.switched == {"fill"}
+    unit.carrying = NS(task=NS(id="fill"), agent="filler-1")        # its new leg, held up again
+    finish.update({"filler-2": 10.0})                               # and now the one it left the sooner
+    asyncio.run(RecipeProduct.choose_again(unit, "held up"))
+    assert given == ["to:fill"]
