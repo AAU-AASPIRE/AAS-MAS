@@ -392,14 +392,14 @@ class TransportAgent(Agent):
 
     async def _held_up(self) -> None:
         """A unit's shuttle waiting to get into the station of its leg (``port.held_up``): said once each time
-        (``LegHeldUp``), so that the unit can choose again."""
+        (``LegHeldUp``), so that the unit can choose again. Not for the Outfeed: there is no other."""
         held_up = getattr(self.port, "held_up", None)
         if held_up is None:
             return
         for unit in list(self.legs):
             shuttle = self.units.get(unit)
             station = await self._table(held_up, shuttle) if shuttle is not None else None
-            if station is None:
+            if station in (None, OUTFEED):
                 self.held.discard(unit)
             elif unit not in self.held:
                 self.held.add(unit)

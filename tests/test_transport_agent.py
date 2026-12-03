@@ -351,3 +351,24 @@ def test_a_shuttle_s_go_counts_only_while_it_is_docked():
     port.docked[3] = (0.0, ("k", "Filling", 0.0, 8.0, True))
     CoordinatedTablePort.go(port, 3, 2.0)
     assert port.gone == {3}
+
+
+
+def test_a_shuttle_held_up_for_the_outfeed_is_not_said_there_is_no_other():
+    import asyncio
+    from types import SimpleNamespace as NS
+    from aaspire_mas.baby.transport_agent import TransportAgent
+
+    said = []
+
+    async def publish(kind, **data):
+        said.append(data["station"])
+
+    async def table(f, *a):
+        return f(*a)
+
+    stations = {1: "Outfeed", 2: "Filling2"}
+    agent = NS(port=NS(held_up=stations.get), legs={"u1": None, "u2": None}, units={"u1": 1, "u2": 2},
+               held=set(), _table=table, trace=lambda *a, **k: None, events=NS(publish=publish), agents={})
+    asyncio.run(TransportAgent._held_up(agent))
+    assert said == ["Filling2"]
