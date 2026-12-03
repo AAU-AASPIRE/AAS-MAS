@@ -246,9 +246,9 @@ class CoordinatedTablePort:
         lay = self.graph.layout
         if getattr(self.graph, "buffers", None):    # the layout's own (free mode: every slot is a place)
             cells = [next(iter(self.graph.places[b].cells)) for b in self.graph.buffers]
-        else:                                        # the slots of no place
+        else:                                        # the slots of no place (not the ones left unused)
             owned = {c for p in self.graph.places.values() if p.kind != "spot" for c in p.cells}
-            cells = sorted(lay.cells - owned)
+            cells = sorted(lay.cells - owned - getattr(self.graph, "unused_cells", frozenset()))
         self.buffers = {f"B:{c[0]},{c[1]}": tuple(v * 1.0 for v in lay.center(c)) for c in cells}   # name: (x, y) m
         self.gone: set[int] = set()            # its product agent said go
         self.waiting: dict[int, bool] = {}     # at a waiting place, said so (a leg to ``wait``)
