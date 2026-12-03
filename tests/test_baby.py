@@ -277,13 +277,13 @@ def test_a_held_up_unit_switches_station_once_per_step_never_back():
         async def quotes(self, task, now, priority):
             return [NS(agent=a, doable=True) for a in finish]
 
-        def option(self, task, q, now, at):
-            return NS(finish=finish[q.agent], quote=q, summary=lambda now: q.agent)
+        def option(self, task, q, now, at, seconds=None):
+            return NS(finish=finish[q.agent] + (seconds or 0.0), quote=q, summary=lambda now: q.agent)
 
         async def give_back(self, step):
             given.append(step)
 
-    unit = NS(clock=NS(now=lambda: 0.0), planner=Planner(), priority=(0,), at=None, held_up=True,
+    unit = NS(clock=NS(now=lambda: 0.0), planner=Planner(), priority=(0,), at=None, held_up=True, held_times={},
               settings=Settings(), switched=set(), _choosing=asyncio.Lock(), decide=lambda *a, **k: None)
     unit.carrying = NS(task=NS(id="fill"), agent="filler-2")
     asyncio.run(RecipeProduct.choose_again(unit, "held up"))
@@ -292,3 +292,31 @@ def test_a_held_up_unit_switches_station_once_per_step_never_back():
     finish.update({"filler-2": 10.0})                               # and now the one it left the sooner
     asyncio.run(RecipeProduct.choose_again(unit, "held up"))
     assert given == ["to:fill"]
+
+
+def test_a_held_up_unit_costs_the_travel_from_where_its_shuttle_is():
+    """Live, 3 Dec: units held up by Filling2 switched to Filling, costed from the Infeed (Filling nearer),
+    though their shuttles stood by Filling2, Filling behind them on the one-way ring. The table's
+    times from where the shuttle is (``LegHeldUp``) are the ones counted."""
+    from types import SimpleNamespace as NS
+
+    given = []
+
+    class Planner:
+        async def quotes(self, task, now, priority):
+            return [NS(agent=a, doable=True) for a in ("filler-1", "filler-2")]
+
+        def option(self, task, q, now, at, seconds=None):
+            travel = seconds if seconds is not None else {"filler-1": 2.0, "filler-2": 3.6}[q.agent]
+            return NS(finish=now + travel + {"filler-1": 9.0, "filler-2": 10.0}[q.agent], quote=q,
+                      summary=lambda now: q.agent)
+
+        async def give_back(self, step):
+            given.append(step)
+
+    unit = NS(clock=NS(now=lambda: 0.0), planner=Planner(), priority=(0,), at=None, held_up=True,
+              held_times={"filler-1": 9.5, "filler-2": 0.6}, settings=Settings(), switched=set(),
+              _choosing=asyncio.Lock(), decide=lambda *a, **k: None)
+    unit.carrying = NS(task=NS(id="fill"), agent="filler-2")
+    asyncio.run(RecipeProduct.choose_again(unit, "held up"))
+    assert given == []                                  # from the Infeed it would have switched (11 < 13.6)

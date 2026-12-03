@@ -404,8 +404,11 @@ class TransportAgent(Agent):
             elif unit not in self.held:
                 self.held.add(unit)
                 self.trace("table", event="held up", shuttle=shuttle, station=station, unit=unit)
+                # with the travel from where its shuttle is now to each station, for the unit's choice
+                times = await self._table(self.port.travel_from, shuttle) if hasattr(self.port, "travel_from") else {}
                 await self.events.publish(LEG_HELD_UP, unit=unit, shuttle=shuttle, station=station,
-                                          agent=self.agents.get(station, station))
+                                          agent=self.agents.get(station, station),
+                                          times={self.agents.get(s, s): t for s, t in times.items()})
 
     async def _in_order(self) -> None:
         """The Infeed's queue in the order of the units' plans: of the units waiting there to be loaded

@@ -129,6 +129,7 @@ class RecipeProduct(Agent):
         self.shuttle_out = False                          # its shuttle went out of service
         self.carrying: Slot | None = None                 # the step whose leg is under way
         self.held_up = False                              # and its shuttle waits to get into the station
+        self.held_times: dict[str, float] = {}            # then, the table's travel from there to each station
         self.switched: set[str] = set()                   # the steps it switched station for (once per step)
         self._choosing = asyncio.Lock()
         self.carrier = self.settings.transport            # the transport agent that carries it (found at start)
@@ -403,11 +404,11 @@ class RecipeProduct(Agent):
             self.docked_at = None
             self.trace("transport", event="accepted", to=to, shuttle=self.shuttle)
             await round_.accept(proposal)
-            self.carrying, self.held_up = slot, False
+            self.carrying, self.held_up, self.held_times = slot, False, {}
             try:
                 result = await round_.result(settings.step_seconds)
             finally:
-                self.carrying, self.held_up = None, False
+                self.carrying, self.held_up, self.held_times = None, False, {}
             if result is None or result.type != b.DONE:
                 return self._not_carried(to, "no result in time" if result is None else _why([result]))
             done = {e.get("idShort"): e.get("value") for c in result.elements for e in c.get("value") or []}
@@ -433,7 +434,9 @@ class RecipeProduct(Agent):
             quotes = [q for q in await self.planner.quotes(slot.task, now, self.priority) if q.doable]
             if self.carrying is not slot or not self.held_up:
                 return                                       # (there meanwhile, or moving on)
-            options = {q.agent: self.planner.option(slot.task, q, now, self.at) for q in quotes}
+            # the travel from where its shuttle is (the table's times), not from its last station
+            options = {q.agent: self.planner.option(slot.task, q, now, self.at, seconds=self.held_times.get(q.agent))
+                       for q in quotes}
             booked = options.get(slot.agent)
             best = min(options.values(), key=lambda o: (o.finish, o.quote.agent), default=None)
             if booked is None or best is None or best.quote.agent == slot.agent:
@@ -569,7 +572,7 @@ class HeldWatch(Cyclic):
         agent: RecipeProduct = self.agent
         event = await agent._held.get()
         if event is not None and event.data.get("unit") == agent.unit and agent.carrying is not None:
-            agent.held_up = True
+            agent.held_up, agent.held_times = True, dict(event.data.get("times") or {})
             await agent.choose_again(f"held up for {event.data.get('agent')}")
 
 

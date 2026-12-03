@@ -299,8 +299,9 @@ class Planner:
 
     # The search ---------------------------------------------------------------------------------------
 
-    def option(self, task: Task, quote: Quote, after: float, at: Pose | None) -> Option:
-        travel = self.travel.seconds(at, quote.station) if self.travel else 0.0
+    def option(self, task: Task, quote: Quote, after: float, at: Pose | None, seconds: float | None = None) -> Option:
+        """``seconds``: the travel there as the table says it (from where its shuttle is), not from ``at``."""
+        travel = seconds if seconds is not None else self.travel.seconds(at, quote.station) if self.travel else 0.0
         distance = self.travel.distance(at, quote.station) if self.travel else 0.0
         arrival = after + travel
         start = quote.start(arrival)
