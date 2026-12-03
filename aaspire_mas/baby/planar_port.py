@@ -642,10 +642,16 @@ class CoordinatedTablePort:
                 if agent is None:
                     continue
                 pts = [self.coord.layout.center(a.to) for a in agent.actions]
-            if x in self.moving:                     # (a buffer is no place of the graph's: its own name)
-                to = self.moving[x]
-                pts.append(self.buffers[to] if to in self.buffers else (self.graph.places[to].x, self.graph.places[to].y))
             found[x] = [(px * 1000, py * 1000) for px, py in pts]
+        return found
+
+    @property
+    def goals(self) -> dict:
+        """Where each moving shuttle is sent (mm), routed there yet or not, for the live window."""
+        found = {}
+        for x, to in self.moving.items():            # (a buffer is no place of the graph's: its own name)
+            px, py = self.buffers[to] if to in self.buffers else (self.graph.places[to].x, self.graph.places[to].y)
+            found[x] = (px * 1000, py * 1000)
         return found
 
     def _schedule(self, x, t):
