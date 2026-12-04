@@ -513,7 +513,16 @@ def main(argv=None) -> int:
         outcome = (f"Stopped ({found['stopped'].removesuffix(': stopped')}): {done}" if found.get("stopped")
                    else f"Finished: {done}; the table is free")
         found["view"].finish(args.out, outcome=outcome, hold_s=args.hold)
-    return 0 if found["complete"] == args.units else 1
+    code = 0 if found["complete"] == args.units else 1
+    if args.driver == "pmc" and args.live:
+        # Everything is written and the PMC let go: ended here, not by pythonnet's shutdown, which with the
+        # agents on a thread of their own crashed once in ten runs (4 Dec: an access violation in
+        # Runtime.Shutdown, after the run).
+        import os
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+    return code
 
 
 if __name__ == "__main__":
